@@ -70,16 +70,20 @@ final class ImportModel: ObservableObject {
         defer { busy = false }
         cancelRequested = false
         let pending = rows.indices.filter { rows[$0].matched == nil && !rows[$0].skipped }
+        // Snapshot sources before the task group: its body
+        // closure is not main-actor isolated, so reading
+        // `rows` inside it does not compile under Swift 6.
+        let pendingItems = pending.map { ($0, rows[$0].source) }
+        let service = appleMusic
         var done = 0
         var failures = 0
         var firstError = ""
         var stopped = ""
-        var iterator = pending.makeIterator()
-        await withTaskGroup(of: (Int, MatchOutcome).self) { group in
+        var iterator = pendingItems.makeIterator()
+        await withTaskGroup(of: (Int, MatchOutcome).self) { @MainActor group in
             func enqueue() {
-                guard let index = iterator.next() else { return }
-                let source = rows[index].source
-                group.addTask { (index, await self.appleMusic.match(source)) }
+                guard let (index, source) = iterator.next() else { return }
+                group.addTask { (index, await service.match(source)) }
             }
             for _ in 0..<min(3, pending.count) { enqueue() }
             while let (index, outcome) = await group.next() {
