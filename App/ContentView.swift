@@ -4,6 +4,8 @@ struct MatchRow: Identifiable {
     var id: UUID { source.id }
     var source: SourceSong
     var matched: CatalogSong?
+    var tier = 0
+    var searchFailed = false
     var skipped = false
     var manual = false
 }
@@ -21,8 +23,13 @@ final class ImportModel: ObservableObject {
 
     let appleMusic = AppleMusicService()
 
+    private var cancelRequested = false
+
     var matchedRows: [MatchRow] { rows.filter { $0.matched != nil && !$0.skipped } }
     var unmatchedRows: [MatchRow] { rows.filter { $0.matched == nil && !$0.skipped } }
+    var failedRows: [MatchRow] { rows.filter { $0.searchFailed && $0.matched == nil && !$0.skipped } }
+
+    func cancelMatching() { cancelRequested = true }
     var skippedRows: [MatchRow] { rows.filter { $0.skipped } }
 
     func run() async {
@@ -52,17 +59,64 @@ final class ImportModel: ObservableObject {
         }
     }
 
+    /// Three searches in flight: fast enough for a
+    /// 1510-song list, slow enough to stay under catalog
+    /// rate limits. Search failures are counted apart from
+    /// genuine non-matches, and a run where the first
+    /// searches all fail stops early with the real error
+    /// instead of grinding through the whole list.
     func matchAll() async {
         busy = true
         defer { busy = false }
+        cancelRequested = false
+        let pending = rows.indices.filter { rows[$0].matched == nil && !rows[$0].skipped }
         var done = 0
-        for index in rows.indices where rows[index].matched == nil && !rows[index].skipped {
-            if Task.isCancelled { break }
-            rows[index].matched = await appleMusic.match(rows[index].source)
-            done += 1
-            stage = "匹配中 \(done)/\(rows.count)"
+        var failures = 0
+        var firstError = ""
+        var stopped = ""
+        var iterator = pending.makeIterator()
+        await withTaskGroup(of: (Int, MatchOutcome).self) { group in
+            func enqueue() {
+                guard let index = iterator.next() else { return }
+                let source = rows[index].source
+                group.addTask { (index, await self.appleMusic.match(source)) }
+            }
+            for _ in 0..<min(3, pending.count) { enqueue() }
+            while let (index, outcome) = await group.next() {
+                done += 1
+                switch outcome {
+                case .matched(let song, let tier):
+                    rows[index].matched = song
+                    rows[index].tier = tier
+                    rows[index].searchFailed = false
+                case .unmatched:
+                    rows[index].searchFailed = false
+                case .failed(let message):
+                    rows[index].searchFailed = true
+                    failures += 1
+                    if firstError.isEmpty { firstError = message }
+                }
+                stage = "匹配中 \(done)/\(pending.count)，已对上 \(matchedRows.count) 首"
+                if cancelRequested {
+                    stopped = "已停止"
+                    group.cancelAll()
+                    break
+                }
+                if failures >= 5, matchedRows.isEmpty, done <= 8 {
+                    stopped = "曲库搜索一直失败，先停了：\(firstError)"
+                    group.cancelAll()
+                    break
+                }
+                enqueue()
+            }
         }
-        stage = "匹配完成：\(matchedRows.count) 首对上，\(unmatchedRows.count) 首没对上"
+        if !stopped.isEmpty {
+            error = stopped
+            stage = "匹配停下：\(matchedRows.count) 首对上，\(failedRows.count) 首搜索失败"
+            return
+        }
+        stage = "匹配完成：\(matchedRows.count) 首对上，\(unmatchedRows.count - failedRows.count) 首没对上"
+            + (failedRows.isEmpty ? "" : "，\(failedRows.count) 首搜索失败（可再点开始匹配重试）")
     }
 
     func create() async {
@@ -111,6 +165,11 @@ struct ContentView: View {
                     Text("建歌单要订阅；自签安装可能缺 MusicKit 权限，授权或建歌单会失败。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !model.appleMusic.searchNote.isEmpty {
+                        Text(model.appleMusic.searchNote)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
                 Section("歌单链接") {
                     TextEditor(text: $model.input)
@@ -123,9 +182,12 @@ struct ContentView: View {
                     }
                     .disabled(model.busy || model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if !model.rows.isEmpty, model.appleMusic.authorized,
-                       model.matchedRows.isEmpty {
+                       !model.unmatchedRows.isEmpty {
                         Button("开始匹配") { Task { await model.matchAll() } }
                             .disabled(model.busy)
+                    }
+                    if model.busy, !model.rows.isEmpty {
+                        Button("停止匹配", role: .destructive) { model.cancelMatching() }
                     }
                 }
                 if !model.stage.isEmpty || !model.error.isEmpty || !model.result.isEmpty {
@@ -144,7 +206,10 @@ struct ContentView: View {
                         LabeledContent("歌单", value: model.playlistName)
                         LabeledContent("来源", value: model.platformName)
                         LabeledContent("已匹配", value: "\(model.matchedRows.count) 首")
-                        LabeledContent("未匹配", value: "\(model.unmatchedRows.count) 首")
+                        LabeledContent("未匹配", value: "\(model.unmatchedRows.count - model.failedRows.count) 首")
+                        if !model.failedRows.isEmpty {
+                            LabeledContent("搜索失败", value: "\(model.failedRows.count) 首")
+                        }
                         if !model.skippedRows.isEmpty {
                             LabeledContent("已跳过", value: "\(model.skippedRows.count) 首")
                         }
@@ -215,9 +280,13 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let matched = row.matched {
-                Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(row.manual ? "（手动）" : "")")
+                Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "")")
                     .font(.caption)
                     .foregroundStyle(.green)
+            } else if row.searchFailed {
+                Text("搜索失败，不是曲库没有")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
     }
@@ -300,6 +369,8 @@ struct ManualPickView: View {
     private func pick(_ candidate: CatalogSong) {
         if let index = model.rows.firstIndex(where: { $0.id == row.id }) {
             model.rows[index].matched = candidate
+            model.rows[index].tier = 0
+            model.rows[index].searchFailed = false
             model.rows[index].manual = true
             model.rows[index].skipped = false
         }
