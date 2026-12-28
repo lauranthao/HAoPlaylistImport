@@ -350,15 +350,58 @@ final class AppleMusicService: ObservableObject {
         }
     }
 
-    /// Plain-language error for the UI: no domains, no
-    /// codes, no English framework names.
+    /// Short diagnostic tail (domain + code) appended to
+    /// human messages: build 9 swallowed the real error
+    /// behind "建歌单没成功，稍后再试", leaving nothing to
+    /// diagnose from a screenshot.
+    static func diagnostic(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code)"
+    }
+
+    /// Plain-language error for the UI, with the diagnostic
+    /// tail kept so a screenshot still identifies the cause.
     static func describe(_ error: Error) -> String {
         let text = error.localizedDescription
+        let tail = "（\(diagnostic(error))）"
         if text.contains("MusicToken") || text.contains("developer token") {
-            return "当前签名用不了曲库直连"
+            return "当前签名用不了曲库直连\(tail)"
         }
-        if (error as? URLError) != nil { return "网络连不上" }
-        return text
+        if (error as? URLError) != nil { return "网络连不上\(tail)" }
+        return text.contains(tail) ? text : "\(text)\(tail)"
+    }
+
+    /// Classic cloud-library authorization for the media
+    /// library route: MPMediaLibrary authorization alone
+    /// does not grant adding catalog songs to the user's
+    /// cloud library; SKCloudServiceController does, and
+    /// its capability check says whether this account may
+    /// add at all (subscription + Sync Library). Returns a
+    /// human note when something is missing, nil when the
+    /// account can add. Callers still try the other routes;
+    /// the note only joins the final error.
+    static func cloudLibraryNote() async -> String? {
+        let status = await withCheckedContinuation { continuation in
+            SKCloudServiceController.requestAuthorization {
+                continuation.resume(returning: $0)
+            }
+        }
+        guard status == .authorized else {
+            return "云端资料库没授权（状态 \(status.rawValue)），到系统设置里打开媒体与 Apple Music 权限"
+        }
+        let result: (SKCloudServiceCapability, Error?) =
+            await withCheckedContinuation { continuation in
+                SKCloudServiceController().requestCapabilities { capabilities, error in
+                    continuation.resume(returning: (capabilities, error))
+                }
+            }
+        if let error = result.1 {
+            return "云端资料库权限读不到：\(describe(error))"
+        }
+        guard result.0.contains(.addToCloudMusicLibrary) else {
+            return "账号没有加入云端资料库的权限（检查 Apple Music 订阅和同步资料库是否打开）"
+        }
+        return nil
     }
 
     private func searchMusicKit(_ term: String) async throws -> [CatalogSong] {
@@ -647,7 +690,7 @@ final class AppleMusicService: ObservableObject {
             @unknown default: kind = "\(stage)：资料库错误"
             }
         }
-        return kind
+        return "\(kind)（\(diagnostic(error))）"
     }
 
     /// Resolve a matched song to a MusicKit song in the
@@ -725,6 +768,10 @@ final class AppleMusicService: ObservableObject {
         var failures: [(reason: String, count: Int, example: String)] = []
         /// Item index -> failure reason, for marking rows.
         var failedItems: [Int: String] = [:]
+        /// Route note worth telling the user (an empty
+        /// playlist left behind, songs added to the existing
+        /// same-name playlist, ...).
+        var note = ""
     }
 
 
@@ -754,13 +801,77 @@ final class AppleMusicService: ObservableObject {
             : "\(region) 区曲库有同名歌但核对不上同一版")
     }
 
-    /// Create + add through the system media library by
-    /// store id. MusicKit catalog fetch needs a developer
-    /// token (MusicTokenRequestError 5 on a self-signed
-    /// install), which made every matched song fail to
-    /// resolve; MPMediaPlaylist addItem(withProductID:)
-    /// needs only media-library authorization plus the
-    /// subscription, the same route older importers use.
+    /// Playlists currently in the library, for spotting the
+    /// one a creation call just made (same-name playlists
+    /// from earlier attempts must not be mistaken for it).
+    private static func libraryPlaylists() -> [MPMediaPlaylist] {
+        (MPMediaQuery.playlists().collections ?? [])
+            .compactMap { $0 as? MPMediaPlaylist }
+    }
+
+    /// Add resolved store ids to a media-library playlist.
+    /// Songs already in the playlist and duplicate ids in
+    /// the source count as added, not re-added. Each add
+    /// retries once after a pause (a just-created playlist
+    /// is not always writable immediately). Failures keep
+    /// the real error with its diagnostic tail.
+    private func addItems(to playlist: MPMediaPlaylist,
+                          resolved: [(index: Int, productID: String)],
+                          total: Int,
+                          progress: @escaping (Int, Int) -> Void)
+        async -> (added: Int, failures: [(index: Int, reason: String)]) {
+        let existing = Set(playlist.items.map { $0.playbackStoreID })
+        var seen = Set<String>()
+        var added = 0
+        var failures: [(index: Int, reason: String)] = []
+        for entry in resolved {
+            if existing.contains(entry.productID)
+                || !seen.insert(entry.productID).inserted {
+                added += 1
+            } else {
+                var reason: String?
+                for attempt in 0..<2 {
+                    if attempt > 0 {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                    }
+                    reason = await withCheckedContinuation { continuation in
+                        playlist.addItem(withProductID: entry.productID) { error in
+                            continuation.resume(returning: error.map {
+                                "加入歌单被拒（\(Self.storefrontName)）：\(Self.describe($0))"
+                            })
+                        }
+                    }
+                    if reason == nil { break }
+                }
+                if let reason {
+                    failures.append((entry.index, reason))
+                } else {
+                    added += 1
+                }
+            }
+            progress(min(total, added + failures.count), total)
+        }
+        return (added, failures)
+    }
+
+    /// Create the playlist and add every matched song,
+    /// trying each route that can work on a self-signed
+    /// install, in order:
+    /// 1. Media library: getPlaylist + addItem by store id
+    ///    (needs media + cloud-library authorization).
+    /// 2. MusicKit creates the empty playlist (this worked
+    ///    even when catalog fetch did not), then the new
+    ///    playlist is found in the media library and songs
+    ///    go in by store id.
+    /// 3. MusicKit per-song resolve + add, for installs
+    ///    where catalog fetch works.
+    /// 4. An existing same-name playlist, deduped.
+    /// Build 9 fell from route 1 straight into per-song
+    /// MusicKit resolve, which needs a developer token a
+    /// self-signed install cannot get, so every song failed
+    /// before any playlist existed and the UI showed only
+    /// "建歌单没成功，稍后再试". Every route's real error is
+    /// now kept and reported together when all fail.
     func createPlaylist(name: String,
                         items: [(source: SourceSong, matched: CatalogSong)],
                         progress: @escaping (Int, Int) -> Void) async throws -> CreateOutcome {
@@ -770,6 +881,7 @@ final class AppleMusicService: ObservableObject {
         guard auth == .authorized else {
             throw ImportError.message("媒体库没授权，到系统设置里打开媒体与 Apple Music 权限")
         }
+        let cloudNote = await Self.cloudLibraryNote()
         var outcome = CreateOutcome()
         var failureCounts: [String: (count: Int, example: String)] = [:]
         func recordFailure(index: Int, reason: String) {
@@ -778,6 +890,12 @@ final class AppleMusicService: ObservableObject {
             var entry = failureCounts[reason] ?? (0, items[index].source.title)
             entry.count += 1
             failureCounts[reason] = entry
+        }
+        func finish() -> CreateOutcome {
+            outcome.failures = failureCounts
+                .map { (reason: $0.key, count: $0.value.count, example: $0.value.example) }
+                .sorted { $0.count > $1.count }
+            return outcome
         }
         var resolved: [(index: Int, productID: String)] = []
         for (index, item) in items.enumerated() {
@@ -797,137 +915,153 @@ final class AppleMusicService: ObservableObject {
             throw ImportError.message(
                 "一首歌都没能在\(Self.storefrontName)曲库对上，没建歌单。\(summary)")
         }
+
+        let preExisting = Self.libraryPlaylists()
+        let preExistingIDs = Set(preExisting.map { $0.persistentID })
+        var routeErrors: [String] = []
+        if let cloudNote { routeErrors.append(cloudNote) }
+        var emptyPlaylistLeft = false
+        var createdIDs = preExistingIDs
+
+        // Route 1: media library create + add by store id.
         let metadata = MPMediaPlaylistCreationMetadata(name: name)
-        let playlist: MPMediaPlaylist
+        metadata.descriptionText = "由 HAo 歌单导入创建"
         do {
-            playlist = try await withCheckedThrowingContinuation { continuation in
-                MPMediaLibrary.default().getPlaylist(
-                    with: UUID(), creationMetadata: metadata
-                ) { playlist, error in
-                    if let playlist {
-                        continuation.resume(returning: playlist)
-                    } else {
-                        continuation.resume(throwing: error
-                            ?? ImportError.message("建歌单失败，系统没给原因"))
+            let playlist: MPMediaPlaylist =
+                try await withCheckedThrowingContinuation { continuation in
+                    MPMediaLibrary.default().getPlaylist(
+                        with: UUID(), creationMetadata: metadata
+                    ) { playlist, error in
+                        if let playlist {
+                            continuation.resume(returning: playlist)
+                        } else {
+                            continuation.resume(throwing: error
+                                ?? ImportError.message("建歌单失败，系统没给原因"))
+                        }
                     }
                 }
-            }
-        } catch {
-            // Media-library creation refused: MusicKit route
-            // as fallback, with its own real errors.
-            return try await createPlaylistMusicKit(
-                name: name, items: items, progress: progress)
-        }
-        for entry in resolved {
-            let failure: String? = await withCheckedContinuation { continuation in
-                playlist.addItem(withProductID: entry.productID) { error in
-                    continuation.resume(returning: error.map { _ in
-                        "加入歌单被拒（\(Self.storefrontName)）"
-                    })
+            createdIDs.insert(playlist.persistentID)
+            let result = await addItems(to: playlist, resolved: resolved,
+                                        total: items.count, progress: progress)
+            if result.added > 0 {
+                outcome.added = result.added
+                for failure in result.failures {
+                    recordFailure(index: failure.index, reason: failure.reason)
                 }
+                return finish()
             }
-            if let failure {
-                recordFailure(index: entry.index, reason: failure)
-            } else {
-                outcome.added += 1
-            }
-            progress(min(items.count, outcome.added + outcome.failed), items.count)
-        }
-        outcome.failures = failureCounts
-            .map { (reason: $0.key, count: $0.value.count, example: $0.value.example) }
-            .sorted { $0.count > $1.count }
-        return outcome
-    }
-
-    /// Most stable route, in order:
-    /// 1. Resolve every matched song in the user's own
-    ///    storefront first, so a cross-region id problem is
-    ///    known before any playlist exists.
-    /// 2. Create the playlist WITH the first batch of songs
-    ///    in one call (the route that avoids per-song add
-    ///    entirely); if that call is rejected, fall back to
-    ///    an empty playlist plus per-song adds so one bad
-    ///    song cannot sink the batch.
-    /// 3. Remaining songs go in one by one with the
-    ///    library-first fallback. If the first five adds
-    ///    all fail the same way and nothing has landed,
-    ///    stop instead of grinding through the whole list.
-    /// Every failure keeps its real error text, categorized.
-    func createPlaylistMusicKit(name: String,
-                        items: [(source: SourceSong, matched: CatalogSong)],
-                        progress: @escaping (Int, Int) -> Void) async throws -> CreateOutcome {
-        var outcome = CreateOutcome()
-        var failureCounts: [String: (count: Int, example: String)] = [:]
-        func recordFailure(index: Int, reason: String) {
-            outcome.failed += 1
-            outcome.failedItems[index] = reason
-            var entry = failureCounts[reason] ?? (0, items[index].source.title)
-            entry.count += 1
-            failureCounts[reason] = entry
+            emptyPlaylistLeft = true
+            routeErrors.append("媒体库路线：歌单建好了但一首没加进去"
+                + (result.failures.first.map { "（如《\(items[$0.index].source.title)》：\($0.reason)）" } ?? ""))
+        } catch {
+            routeErrors.append("媒体库路线建歌单失败：\(Self.describe(error))")
         }
 
-        var resolved: [(index: Int, song: MusicKit.Song)] = []
-        for (index, item) in items.enumerated() {
-            let result = await resolveSong(source: item.source, matched: item.matched)
-            if let song = result.song {
-                resolved.append((index, song))
-            } else {
-                recordFailure(index: index,
-                              reason: result.error ?? "自己账号区曲库找不到这首")
-            }
-            progress(index + 1, items.count)
-        }
-        guard !resolved.isEmpty else {
-            let summary = failureCounts
-                .map { "\($0.key)（\($0.value.count) 首）" }
-                .joined(separator: "；")
-            throw ImportError.message(
-                "一首歌都没能在自己账号区曲库取到，没建歌单。\(summary)")
-        }
-
-        let batchSize = 50
-        let firstBatch = Array(resolved.prefix(batchSize))
-        var playlist: MusicKit.Playlist
-        var pending: [(index: Int, song: MusicKit.Song)]
+        // Route 2: MusicKit creates the playlist, media
+        // library adds by store id.
+        var musicKitPlaylist: MusicKit.Playlist?
         do {
-            playlist = try await MusicLibrary.shared.createPlaylist(
-                name: name, items: firstBatch.map { $0.song })
-            outcome.added += firstBatch.count
-            pending = Array(resolved.dropFirst(batchSize))
+            musicKitPlaylist = try await MusicLibrary.shared.createPlaylist(name: name)
         } catch {
-            // Batch creation rejected (one bad item can sink
-            // it): empty playlist, then per-song adds isolate
-            // the bad songs and report each real error.
-            playlist = try await MusicLibrary.shared.createPlaylist(name: name)
-            pending = resolved
+            routeErrors.append("MusicKit 路线建歌单失败：\(Self.categorize(error, stage: "建歌单"))")
         }
-
-        var consecutiveSameFailure = 0
-        var lastReason = ""
-        for (position, entry) in pending.enumerated() {
-            if let reason = await addSong(entry.song, to: playlist) {
-                recordFailure(index: entry.index, reason: reason)
-                consecutiveSameFailure = reason == lastReason
-                    ? consecutiveSameFailure + 1 : 1
-                lastReason = reason
-                if outcome.added == 0, consecutiveSameFailure >= 5 {
-                    for rest in pending.dropFirst(position + 1) {
-                        recordFailure(index: rest.index,
-                                      reason: "同类失败已停：\(reason)")
-                    }
-                    break
+        if let musicKitPlaylist {
+            var found: MPMediaPlaylist?
+            for _ in 0..<6 where found == nil {
+                found = Self.libraryPlaylists().first {
+                    $0.name == name && !createdIDs.contains($0.persistentID)
                 }
-            } else {
-                outcome.added += 1
-                consecutiveSameFailure = 0
-                lastReason = ""
+                if found == nil {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
             }
-            progress(min(items.count, outcome.added + outcome.failed), items.count)
+            if let found {
+                createdIDs.insert(found.persistentID)
+                let result = await addItems(to: found, resolved: resolved,
+                                            total: items.count, progress: progress)
+                if result.added > 0 {
+                    outcome.added = result.added
+                    for failure in result.failures {
+                        recordFailure(index: failure.index, reason: failure.reason)
+                    }
+                    if emptyPlaylistLeft {
+                        outcome.note = "另外留了一个同名空歌单，可以在 Apple Music 里删掉"
+                    }
+                    return finish()
+                }
+                emptyPlaylistLeft = true
+                routeErrors.append("MusicKit 建的歌单按 id 加歌也失败"
+                    + (result.failures.first.map { "（如《\(items[$0.index].source.title)》：\($0.reason)）" } ?? ""))
+            } else {
+                routeErrors.append("MusicKit 歌单建好了，但媒体库里暂时找不到它")
+            }
+
+            // Route 3: MusicKit per-song resolve + add.
+            var added = 0
+            var succeeded = Set<Int>()
+            var failures: [(index: Int, reason: String)] = []
+            var consecutiveSameFailure = 0
+            var lastReason = ""
+            for entry in resolved {
+                let item = items[entry.index]
+                let result = await resolveSong(source: item.source,
+                                               matched: item.matched)
+                var reason = result.error
+                if let song = result.song {
+                    reason = await addSong(song, to: musicKitPlaylist)
+                }
+                if let reason {
+                    failures.append((entry.index, reason))
+                    consecutiveSameFailure = reason == lastReason
+                        ? consecutiveSameFailure + 1 : 1
+                    lastReason = reason
+                    if added == 0, consecutiveSameFailure >= 5 { break }
+                } else {
+                    added += 1
+                    succeeded.insert(entry.index)
+                    consecutiveSameFailure = 0
+                    lastReason = ""
+                }
+                progress(min(items.count, added + failures.count), items.count)
+            }
+            if added > 0 {
+                outcome.added = added
+                for failure in failures {
+                    recordFailure(index: failure.index, reason: failure.reason)
+                }
+                // Songs never attempted after the early stop.
+                let attempted = Set(failures.map { $0.index }).union(succeeded)
+                for entry in resolved where !attempted.contains(entry.index) {
+                    recordFailure(index: entry.index,
+                                  reason: "同类失败已停：\(lastReason)")
+                }
+                if emptyPlaylistLeft {
+                    outcome.note = "另外留了一个同名空歌单，可以在 Apple Music 里删掉"
+                }
+                return finish()
+            }
+            routeErrors.append("MusicKit 逐首加入也失败"
+                + (failures.first.map { "（如《\(items[$0.index].source.title)》：\($0.reason)）" } ?? ""))
         }
 
-        outcome.failures = failureCounts
-            .map { (reason: $0.key, count: $0.value.count, example: $0.value.example) }
-            .sorted { $0.count > $1.count }
-        return outcome
+        // Route 4: existing same-name playlist, deduped.
+        if let existing = preExisting.first(where: { $0.name == name }) {
+            let result = await addItems(to: existing, resolved: resolved,
+                                        total: items.count, progress: progress)
+            if result.added > 0 {
+                outcome.added = result.added
+                for failure in result.failures {
+                    recordFailure(index: failure.index, reason: failure.reason)
+                }
+                outcome.note = "新建歌单没成功，已加进已有的同名歌单「\(name)」（重复的歌没重复加）"
+                return finish()
+            }
+            routeErrors.append("加进已有同名歌单也失败"
+                + (result.failures.first.map { "（\($0.reason)）" } ?? ""))
+        }
+
+        throw ImportError.message(
+            "建歌单没成功。\(routeErrors.joined(separator: "；"))"
+            + (emptyPlaylistLeft ? "。已建好的空歌单留在 Apple Music 里" : ""))
     }
 }

@@ -332,6 +332,7 @@ final class ImportModel: ObservableObject {
             for failure in outcome.failures {
                 text += "\n失败 \(failure.count) 首（如《\(failure.example)》）：\(failure.reason)"
             }
+            if !outcome.note.isEmpty { text += "\n\(outcome.note)" }
             result = text
             let retrySongs = rows.filter { !$0.skipped }
                 .filter { $0.matched == nil || !$0.addFailedReason.isEmpty }
@@ -350,7 +351,11 @@ final class ImportModel: ObservableObject {
             records = Array(records.prefix(50))
             saveRecords()
         } catch {
-            self.error = "建歌单没成功，稍后再试"
+            // Keep the real reason (human words plus the
+            // diagnostic tail) instead of a bare "稍后再试":
+            // a screenshot of this line is the diagnosis.
+            self.error = (error as? LocalizedError)?.errorDescription
+                ?? "建歌单没成功：\(error.localizedDescription)"
             stage = ""
         }
     }

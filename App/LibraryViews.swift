@@ -884,7 +884,8 @@ struct MergePage: View {
                 + (outcome.skipped > 0 ? "，跳过 \(outcome.skipped) 首（重复或缺曲库 id）" : "")
             selected = []
         } catch {
-            self.error = "合并没成功，稍后再试"
+            self.error = (error as? LocalizedError)?.errorDescription
+                ?? "合并没成功：\(error.localizedDescription)"
         }
     }
 }

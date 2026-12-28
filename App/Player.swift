@@ -213,6 +213,7 @@ final class LibraryStore: ObservableObject {
         guard !ids.isEmpty else {
             throw ImportError.message("选中的歌单里没有可合并的歌（缺曲库 id）")
         }
+        let cloudNote = await AppleMusicService.cloudLibraryNote()
         let metadata = MPMediaPlaylistCreationMetadata(name: name)
         let playlist: MPMediaPlaylist = try await withCheckedThrowingContinuation { continuation in
             MPMediaLibrary.default().getPlaylist(
@@ -220,20 +221,38 @@ final class LibraryStore: ObservableObject {
             ) { playlist, error in
                 if let playlist {
                     continuation.resume(returning: playlist)
+                } else if let error {
+                    continuation.resume(throwing: ImportError.message(
+                        "合并建歌单失败：\(AppleMusicService.describe(error))"
+                        + (cloudNote.map { "；\($0)" } ?? "")))
                 } else {
-                    continuation.resume(throwing: error
-                        ?? ImportError.message("建歌单失败，系统没给原因"))
+                    continuation.resume(throwing: ImportError.message(
+                        "合并建歌单失败，系统没给原因"
+                        + (cloudNote.map { "；\($0)" } ?? "")))
                 }
             }
         }
         var added = 0
+        var firstFailure = ""
         for id in ids {
             let failure: String? = await withCheckedContinuation { continuation in
                 playlist.addItem(withProductID: id) { error in
-                    continuation.resume(returning: error?.localizedDescription)
+                    continuation.resume(returning: error.map {
+                        AppleMusicService.describe($0)
+                    })
                 }
             }
-            if failure == nil { added += 1 } else { skipped += 1 }
+            if let failure {
+                skipped += 1
+                if firstFailure.isEmpty { firstFailure = failure }
+            } else {
+                added += 1
+            }
+        }
+        guard added > 0 else {
+            throw ImportError.message(
+                "合并歌单建好了但一首没加进去：\(firstFailure)"
+                + (cloudNote.map { "；\($0)" } ?? ""))
         }
         await load()
         return (added, skipped)
