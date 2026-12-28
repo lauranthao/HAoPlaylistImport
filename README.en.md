@@ -19,7 +19,7 @@ Import playlists from other music platforms into Apple Music. Standalone iOS app
 
 ## Matching
 
-Strict matching to avoid wrong versions: identical title, identical version markers (live / remaster / instrumental / remix …), every credited source artist present with the same lead, length within three seconds, and the album agreeing. Anything uncertain is left for a manual pick instead of substituting a near version.
+Tiered matching to avoid wrong versions: tier 1 is strict (title, version markers, every artist, length within three seconds, album agreeing); tier 2 drops the album requirement (the same recording sits on singles, deluxe editions and compilations under different album names) with length within five seconds; tier 3 uses an agreeing album when no length is known. Version markers (live / remaster / instrumental / remix …) must agree at every tier, so a live cut never substitutes for the studio cut. Lower-tier matches are labelled in the list. Search failures report the real error and are counted separately from genuine non-matches; if MusicKit catalog search fails, matching falls back to the public catalog search (playlist creation still goes through MusicKit). Large playlists match three at a time, can be stopped midway, and resume from where they left off.
 
 ## Limits
 
