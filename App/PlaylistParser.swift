@@ -11,11 +11,16 @@ enum PlaylistParser {
         if let rawLink = Net.firstMatch(trimmed, pattern: #"(https?://[^\s]+)"#) {
             let link = rawLink.trimmingCharacters(
                 in: CharacterSet(charactersIn: "，。；：、）】》」』”’.,;:!?)]}>"))
-            let shortLinks = ["163cn.tv", "c6.y.qq.com", "t.cn", "url.cn", "v.douyin.com"]
+            let shortLinks = ["163cn.tv", "c6.y.qq.com", "t.cn", "url.cn", "v.douyin.com", "spotify.link", "spotify.app.link"]
             if shortLinks.contains(where: { link.contains($0) }) {
                 let resolved = await resolveRedirect(link)
                 if resolved != link { trimmed = resolved }
             }
+        }
+        if trimmed.contains("spotify.com") || trimmed.contains("spotify:playlist:") {
+            guard let id = Net.firstMatch(trimmed, pattern: #"playlist[/:]([A-Za-z0-9]+)"#)
+            else { throw ImportError.message("链接里没找到歌单，换个链接试试") }
+            return try await spotify(id)
         }
         if trimmed.contains("music.163.com") || trimmed.contains("163cn.tv") {
             guard let id = Net.firstMatch(trimmed, pattern: #"(?<![A-Za-z])id=(\d+)"#)
@@ -54,7 +59,7 @@ enum PlaylistParser {
             throw ImportError.message("咪咕歌单暂时读不到：公开接口要登录才能读，换个链接或粘贴歌曲文本（每行「歌名 - 歌手」）")
         }
         if trimmed.contains("http://") || trimmed.contains("https://") {
-            throw ImportError.message("这个链接暂时认不出来，支持网易云、QQ、酷狗、酷我、波点、汽水的歌单链接")
+            throw ImportError.message("这个链接暂时认不出来，支持 Spotify、网易云、QQ、酷狗、酷我、波点、汽水的歌单链接")
         }
         return try textLines(trimmed)
     }
@@ -103,6 +108,56 @@ enum PlaylistParser {
         guard let (_, response) = try? await Net.session.data(for: request),
               let final = response.url?.absoluteString, !final.isEmpty else { return link }
         return final
+    }
+
+    /// Spotify public playlist via the embed page, which
+    /// server-renders the track list as JSON (no account or
+    /// API key needed). Private playlists return no tracks
+    /// and say so plainly.
+    static func spotify(_ id: String) async throws -> SourcePlaylist {
+        let html = try await Net.text(
+            URL(string: "https://open.spotify.com/embed/playlist/\(id)")!)
+        guard let jsonText = Net.firstMatch(
+                html, pattern: #"<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>"#),
+              let data = jsonText.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { throw ImportError.message("歌单为空或无法读取（Spotify 歌单要公开）") }
+        var entity: [String: Any] = [:]
+        var tracks: [[String: Any]] = []
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                if let list = dict["trackList"] as? [Any], !list.isEmpty, tracks.isEmpty {
+                    tracks = list.compactMap { $0 as? [String: Any] }
+                    entity = dict
+                }
+                for child in dict.values { walk(child) }
+            } else if let list = value as? [Any] {
+                for child in list { walk(child) }
+            }
+        }
+        walk(root)
+        let songs = tracks.compactMap { item -> SourceSong? in
+            let title = Net.str(item["title"]).isEmpty
+                ? Net.str(item["name"]) : Net.str(item["title"])
+            guard !title.isEmpty else { return nil }
+            var artist = Net.str(item["subtitle"])
+            if artist.isEmpty {
+                artist = Net.list(item["artists"])
+                    .map { Net.str($0["name"]) }.joined(separator: " / ")
+            }
+            let album = Net.dict(item["album"])
+            return SourceSong(
+                title: title, artist: artist,
+                album: Net.str(album["name"]),
+                durationMS: Net.int(item["duration"] ?? item["duration_ms"]))
+        }
+        guard !songs.isEmpty else {
+            throw ImportError.message("歌单为空或无法读取（Spotify 歌单要公开）")
+        }
+        var name = Net.str(entity["name"])
+        if name.isEmpty { name = Net.str(entity["title"]) }
+        return SourcePlaylist(name: name.isEmpty ? "导入歌单" : name,
+                              platform: .spotify, songs: songs)
     }
 
     private static func neteaseSong(_ item: [String: Any]) -> SourceSong {

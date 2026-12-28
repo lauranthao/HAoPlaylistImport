@@ -1,7 +1,7 @@
 import Foundation
 import MusicKit
 
-struct CatalogSong: Identifiable, Equatable {
+struct CatalogSong: Identifiable, Equatable, Codable {
     var id: String
     var title: String
     var artist: String
@@ -188,11 +188,33 @@ enum Matcher {
         return nil
     }
 
+    /// 0-100 match score shown per song: title 40, lead
+    /// artist 20, full artist set 10, album 15, length 15
+    /// scaled by how close the lengths are.
+    static func score(source: SourceSong, candidate: CatalogSong) -> Int {
+        var value = 0
+        if coreTitle(source.title) == coreTitle(candidate.title),
+           !coreTitle(source.title).isEmpty { value += 40 }
+        let want = splitArtists(source.artist).map(normalize).filter { !$0.isEmpty }
+        let got = splitArtists(candidate.artist).map(normalize).filter { !$0.isEmpty }
+        let raw = normalize(candidate.artist)
+        if let lead = want.first, present(lead, in: got, raw: raw) { value += 20 }
+        if !want.isEmpty, want.allSatisfy({ present($0, in: got, raw: raw) }) { value += 10 }
+        if albumAgrees(source.album, candidate.album) { value += 15 }
+        if source.durationMS > 0, candidate.durationMS > 0 {
+            let diff = abs(source.durationMS - candidate.durationMS)
+            value += max(0, 15 - diff * 15 / 5_000)
+        } else if albumAgrees(source.album, candidate.album) {
+            value += 8
+        }
+        return min(value, 100)
+    }
+
     /// Best verified candidate across every search term.
     /// A tier-1 tie between different albums stays ambiguous
     /// (manual pick); lower tiers already pin the recording
     /// by length and markers, so the closest one wins.
-    static func best(source: SourceSong, candidates: [CatalogSong]) -> (song: CatalogSong, tier: Int)? {
+    static func best(source: SourceSong, candidates: [CatalogSong]) -> (song: CatalogSong, tier: Int, score: Int)? {
         // A non-streamable hit cannot be added to a
         // playlist; only fall back to it when nothing
         // streamable verified (diagnose explains then).
@@ -206,7 +228,7 @@ enum Matcher {
            albumCore(verified[1].0.album) != albumCore(top.0.album) {
             return nil
         }
-        return (top.0, top.1)
+        return (top.0, top.1, score(source: source, candidate: top.0))
     }
 }
 
@@ -251,7 +273,7 @@ extension Matcher {
 }
 
 enum MatchOutcome {
-    case matched(CatalogSong, tier: Int)
+    case matched(CatalogSong, tier: Int, score: Int)
     case unmatched(reason: String)
     /// Search itself failed; this is not "not in catalog"
     /// and must never be reported as unmatched.
@@ -483,7 +505,7 @@ final class AppleMusicService: ObservableObject {
         return terms
     }
 
-    func match(_ source: SourceSong) async -> MatchOutcome {
+    func match(_ source: SourceSong, minScore: Int = 0) async -> MatchOutcome {
         let terms = Self.queryTerms(source)
         var candidates: [CatalogSong] = []
         var lastError: String?
@@ -522,8 +544,8 @@ final class AppleMusicService: ObservableObject {
                         }
                     }
                     if let hit = Matcher.best(source: source, candidates: candidates),
-                       hit.tier <= 2 {
-                        return .matched(hit.song, tier: hit.tier)
+                       hit.tier <= 2, hit.score >= minScore {
+                        return .matched(hit.song, tier: hit.tier, score: hit.score)
                     }
                     // MusicKit searched the user's storefront;
                     // remaining regions would repeat it.
@@ -532,7 +554,10 @@ final class AppleMusicService: ObservableObject {
             }
         }
         if let hit = Matcher.best(source: source, candidates: candidates) {
-            return .matched(hit.song, tier: hit.tier)
+            guard hit.score >= minScore else {
+                return .unmatched(reason: "匹配分 \(hit.score) 低于最低 \(minScore)，未自动对上（可手动选）")
+            }
+            return .matched(hit.song, tier: hit.tier, score: hit.score)
         }
         if !searched, let lastError { return .failed(lastError) }
         return .unmatched(reason: Matcher.diagnose(source: source, candidates: candidates))

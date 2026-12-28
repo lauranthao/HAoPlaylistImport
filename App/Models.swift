@@ -1,6 +1,7 @@
 import Foundation
 
-enum SourcePlatform: String {
+enum SourcePlatform: String, Codable {
+    case spotify = "Spotify"
     case netease = "网易云音乐"
     case qq = "QQ音乐"
     case kugou = "酷狗音乐"
@@ -10,7 +11,7 @@ enum SourcePlatform: String {
     case text = "文本"
 }
 
-struct SourceSong: Identifiable, Equatable {
+struct SourceSong: Identifiable, Equatable, Codable {
     var id = UUID()
     var title: String
     var artist: String
