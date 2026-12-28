@@ -283,6 +283,8 @@ enum MatchOutcome {
     /// Search itself failed; this is not "not in catalog"
     /// and must never be reported as unmatched.
     case failed(String)
+    /// User pressed stop; not a failure, not unmatched.
+    case cancelled
 }
 
 /// Apple Music through MusicKit. Creating a playlist needs
@@ -490,6 +492,7 @@ final class AppleMusicService: ObservableObject {
         do {
             return try await searchMusicKit(term)
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             let musicKitError = error
             do {
                 let songs = try await searchPublicCatalog(term, country: country)
@@ -509,6 +512,7 @@ final class AppleMusicService: ObservableObject {
         var lastError: Error?
         var anySuccess = false
         for country in Self.allStorefronts {
+            if Task.isCancelled { throw CancellationError() }
             do {
                 let found = try await search(term, country: country)
                 anySuccess = true
@@ -566,15 +570,20 @@ final class AppleMusicService: ObservableObject {
         for phase in phases {
             for term in phase.terms {
                 for country in phase.countries {
+                    if Task.isCancelled { return .cancelled }
                     do {
                         let found = try await search(term, country: country)
                         searched = true
                         Self.merge(found, into: &candidates)
                     } catch {
+                        if Task.isCancelled { return .cancelled }
                         lastError = (error as? LocalizedError)?.errorDescription
                             ?? Self.describe(error)
                         // One retry after a pause covers rate limits.
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        do {
+                            try await Task.sleep(nanoseconds: 1_000_000_000)
+                        } catch { return .cancelled }
+                        if Task.isCancelled { return .cancelled }
                         if let found = try? await search(term, country: country) {
                             searched = true
                             Self.merge(found, into: &candidates)

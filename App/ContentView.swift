@@ -41,6 +41,11 @@ struct ImportRecord: Identifiable, Codable {
 final class ImportModel: ObservableObject {
     @Published var input = ""
     @Published var busy = false
+    /// True from reading the playlist through matching, so
+    /// the stop button is live (and visible) the whole run,
+    /// not only once rows exist.
+    @Published var isMatching = false
+    @Published var stopping = false
     @Published var stage = ""
     @Published var error = ""
     @Published var playlistName = ""
@@ -118,12 +123,43 @@ final class ImportModel: ObservableObject {
     }
 
     private var cancelRequested = false
+    /// The running import/match/create work. Holding the
+    /// handle is what makes stopping real: cancelling it
+    /// cancels the in-flight catalog requests instead of
+    /// waiting for the current songs to finish searching.
+    private var workTask: Task<Void, Never>?
 
     var matchedRows: [MatchRow] { rows.filter { $0.matched != nil && !$0.skipped } }
     var unmatchedRows: [MatchRow] { rows.filter { $0.matched == nil && !$0.skipped } }
     var failedRows: [MatchRow] { rows.filter { $0.searchFailed && $0.matched == nil && !$0.skipped } }
 
-    func cancelMatching() { cancelRequested = true }
+    func startRun() {
+        guard workTask == nil else { return }
+        cancelRequested = false
+        workTask = Task { await run(); workTask = nil }
+    }
+
+    func startMatching() {
+        guard workTask == nil else { return }
+        cancelRequested = false
+        workTask = Task { await matchAll(); workTask = nil }
+    }
+
+    func startCreate() {
+        guard workTask == nil else { return }
+        workTask = Task { await create(); workTask = nil }
+    }
+
+    /// Stop now, not after the current songs finish: flag
+    /// for the loop, cancel the task so in-flight searches
+    /// abort, and say so immediately.
+    func cancelMatching() {
+        guard busy, !stopping else { return }
+        cancelRequested = true
+        stopping = true
+        stage = "正在停止…"
+        workTask?.cancel()
+    }
     var skippedRows: [MatchRow] { rows.filter { $0.skipped } }
 
     /// Unmatched breakdown by reason, biggest first.
@@ -141,7 +177,8 @@ final class ImportModel: ObservableObject {
         result = ""
         rows = []
         busy = true
-        defer { busy = false }
+        isMatching = true
+        defer { busy = false; isMatching = false; stopping = false }
         do {
             stage = "读取歌单…"
             let playlist = try await PlaylistParser.parse(input)
@@ -151,15 +188,24 @@ final class ImportModel: ObservableObject {
             if playlist.dropped > 0 {
                 stage = "歌单读到 \(playlist.songs.count) 首，\(playlist.dropped) 首读不到"
             }
+            if Task.isCancelled || cancelRequested {
+                stage = "已停止"
+                return
+            }
             guard appleMusic.authorized else {
                 stage = "歌单读到了，先授权 Apple Music 再匹配"
                 return
             }
             await matchAll()
         } catch {
-            self.error = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
-            stage = ""
+            if Task.isCancelled || error is CancellationError {
+                self.error = ""
+                stage = "已停止"
+            } else {
+                self.error = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+                stage = ""
+            }
         }
     }
 
@@ -171,8 +217,15 @@ final class ImportModel: ObservableObject {
     /// instead of grinding through the whole list.
     func matchAll() async {
         busy = true
-        defer { busy = false }
-        cancelRequested = false
+        isMatching = true
+        defer { busy = false; isMatching = false; stopping = false }
+        // cancelRequested is cleared by startRun/startMatching,
+        // not here: a stop pressed while the playlist was
+        // still being read must still stop the matching.
+        if cancelRequested || Task.isCancelled {
+            stage = "已停止匹配：\(matchedRows.count) 首对上，可再点开始匹配继续"
+            return
+        }
         let pending = rows.indices.filter { rows[$0].matched == nil && !rows[$0].skipped }
         // Snapshot sources before the task group: its body
         // closure is not main-actor isolated, so reading
@@ -192,6 +245,11 @@ final class ImportModel: ObservableObject {
             }
             for _ in 0..<min(3, pending.count) { enqueue() }
             while let (index, outcome) = await group.next() {
+                if case .cancelled = outcome {
+                    stopped = "已停止"
+                    group.cancelAll()
+                    break
+                }
                 done += 1
                 switch outcome {
                 case .matched(let song, let tier, let score):
@@ -207,10 +265,12 @@ final class ImportModel: ObservableObject {
                     rows[index].searchFailed = true
                     failures += 1
                     if firstError.isEmpty { firstError = message }
+                case .cancelled:
+                    break
                 }
                 progressDone = done; progressTotal = pending.count
                 stage = "匹配中 \(done)/\(pending.count)，已对上 \(matchedRows.count) 首"
-                if cancelRequested {
+                if cancelRequested || Task.isCancelled {
                     stopped = "已停止"
                     group.cancelAll()
                     break
@@ -222,6 +282,11 @@ final class ImportModel: ObservableObject {
                 }
                 enqueue()
             }
+        }
+        if stopped == "已停止" {
+            error = ""
+            stage = "已停止匹配：\(matchedRows.count) 首对上，还剩 \(unmatchedRows.count) 首没匹配，可再点开始匹配继续"
+            return
         }
         if !stopped.isEmpty {
             error = stopped
@@ -553,7 +618,7 @@ struct MigrationPage: View {
                     HStack(spacing: 10) {
                         Button {
                             inputFocused = false
-                            Task { await model.run() }
+                            model.startRun()
                         } label: {
                             Label(model.busy ? "处理中…" : "读取并匹配", systemImage: "wand.and.stars")
                                 .frame(maxWidth: .infinity)
@@ -567,11 +632,17 @@ struct MigrationPage: View {
                         .disabled(model.busy)
                     }
                     if !model.rows.isEmpty, model.appleMusic.authorized, !model.unmatchedRows.isEmpty {
-                        Button("开始匹配") { inputFocused = false; Task { await model.matchAll() } }
+                        Button("开始匹配") { inputFocused = false; model.startMatching() }
                             .disabled(model.busy)
                     }
-                    if model.busy, !model.rows.isEmpty {
-                        Button("停止匹配", role: .destructive) { model.cancelMatching() }
+                    if model.isMatching {
+                        Button(role: .destructive) { model.cancelMatching() } label: {
+                            Label(model.stopping ? "正在停止…" : (model.rows.isEmpty ? "停止读取" : "停止匹配"),
+                                  systemImage: "stop.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.stopping)
                     }
                     Text("支持 Spotify、网易云、QQ、酷狗、酷我、波点、汽水；咪咕要登录读不到。也可粘贴文本，每行「歌名 - 歌手」。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -582,6 +653,15 @@ struct MigrationPage: View {
                                      total: Double(max(model.progressTotal, 1)))
                             .tint(.pink)
                         Text(model.stage).font(.caption).foregroundStyle(.secondary)
+                        if model.isMatching {
+                            Button(role: .destructive) { model.cancelMatching() } label: {
+                                Label(model.stopping ? "正在停止…" : "停止匹配",
+                                      systemImage: "stop.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(model.stopping)
+                        }
                     }
                 } else if !model.stage.isEmpty || !model.error.isEmpty || !model.result.isEmpty {
                     Section {
@@ -609,7 +689,7 @@ struct MigrationPage: View {
                         }
                         Button {
                             inputFocused = false
-                            Task { await model.create() }
+                            model.startCreate()
                         } label: {
                             Label("在 Apple Music 建同名歌单（\(model.matchedRows.count) 首）",
                                   systemImage: "music.note.list")
@@ -667,7 +747,7 @@ struct MigrationPage: View {
                 QRScannerView { code in
                     scanning = false
                     model.input = code
-                    Task { await model.run() }
+                    model.startRun()
                 }
             }
             .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
