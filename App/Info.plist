@@ -26,6 +26,43 @@
 	<string>扫歌单分享二维码导入。</string>
 	<key>NSAppleMusicUsageDescription</key>
 	<string>读取你的 Apple Music 订阅状态，搜索曲库并把导入的歌单建到你的资料库。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>把你选的音乐封面保存到相册。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.haostudio.playlistimport</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>haoimport</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundleAlternateIcons</key>
+		<dict>
+			<key>AltIconPurple</key>
+			<dict>
+				<key>CFBundleIconFiles</key>
+				<array><string>AltIconPurple</string></array>
+				<key>UIPrerenderedIcon</key><true/>
+			</dict>
+			<key>AltIconTeal</key>
+			<dict>
+				<key>CFBundleIconFiles</key>
+				<array><string>AltIconTeal</string></array>
+				<key>UIPrerenderedIcon</key><true/>
+			</dict>
+			<key>AltIconDark</key>
+			<dict>
+				<key>CFBundleIconFiles</key>
+				<array><string>AltIconDark</string></array>
+				<key>UIPrerenderedIcon</key><true/>
+			</dict>
+		</dict>
+	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -285,7 +285,7 @@ final class ImportModel: ObservableObject {
             records = Array(records.prefix(50))
             saveRecords()
         } catch {
-            self.error = "建歌单失败：\(AppleMusicService.describe(error))"
+            self.error = "建歌单没成功，稍后再试"
             stage = ""
         }
     }
@@ -299,8 +299,11 @@ struct ContentView: View {
     @State private var showPlayer = false
     @AppStorage("appearance") private var appearance = "跟随系统"
     @AppStorage("bgEffect") private var bgEffect = true
+    @AppStorage("bgStyle") private var bgStyle = "色彩渐变"
     @AppStorage("bgIntensity") private var bgIntensity = 0.6
+    @AppStorage("bgRange") private var bgRange = 0.6
     @AppStorage("bgTheme") private var bgTheme = ThemeChoice.ember.rawValue
+    @AppStorage("bgCustomVersion") private var bgCustomVersion = 0
     @AppStorage("miniNextButton") private var miniNextButton = true
 
     var body: some View {
@@ -311,7 +314,7 @@ struct ContentView: View {
                 case 0: LibraryTab(store: store, player: player)
                 case 1: TreasureTab(store: store, player: player, model: model)
                 case 2: MemoriesTab(store: store, player: player)
-                default: SettingsTab(model: model)
+                default: SettingsTab(model: model, store: store, player: player)
                 }
             }
             VStack(spacing: 8) {
@@ -328,6 +331,7 @@ struct ContentView: View {
             PlayerPage(player: player, store: store)
         }
         .task {
+            player.store = store
             await model.appleMusic.refreshStatus()
             await store.load()
         }
@@ -336,12 +340,26 @@ struct ContentView: View {
     private var backgroundLayer: some View {
         ZStack {
             Color(.systemBackground)
-            if bgEffect {
+            if bgEffect, bgStyle == "自定义背景", bgCustomVersion > 0,
+               let image = UIImage(contentsOfFile:
+                    BackgroundThemePage.customURL.path) {
+                Image(uiImage: image)
+                    .resizable().scaledToFill()
+                    .opacity(0.25 + 0.75 * bgIntensity)
+                    .scaleEffect(0.9 + 0.3 * bgRange)
+                    .blur(radius: 18 * (1 - bgIntensity))
+                    .ignoresSafeArea()
+                Color(.systemBackground).opacity(0.45)
+                    .ignoresSafeArea()
+            } else if bgEffect {
                 let colors = (ThemeChoice(rawValue: bgTheme) ?? .ember).colors
+                let radius = 260 + 520 * bgRange
                 RadialGradient(colors: [colors[0].opacity(0.35 * bgIntensity), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 520)
+                               center: .topLeading, startRadius: 0,
+                               endRadius: radius)
                 RadialGradient(colors: [colors[1].opacity(0.30 * bgIntensity), .clear],
-                               center: .bottomTrailing, startRadius: 0, endRadius: 520)
+                               center: .bottomTrailing, startRadius: 0,
+                               endRadius: radius)
             }
         }
         .ignoresSafeArea()
@@ -517,7 +535,7 @@ struct MigrationPage: View {
                         }
                     }
                     if !model.appleMusic.searchNote.isEmpty {
-                        Text(model.appleMusic.searchNote).font(.caption).foregroundStyle(.orange)
+                        Text(model.appleMusic.searchNote).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section("歌单链接") {
@@ -753,8 +771,13 @@ struct RecordsPage: View {
                             statCard("共", record.total, .gray)
                         }
                         if !record.retrySongs.isEmpty {
-                            Button("重试未成功的 \(record.retrySongs.count) 首") { model.retry(record) }
-                                .disabled(model.busy)
+                            NavigationLink {
+                                MigrationPage(model: model)
+                                    .onAppear { model.retry(record) }
+                            } label: {
+                                Text("重试未成功的 \(record.retrySongs.count) 首")
+                            }
+                            .disabled(model.busy)
                         }
                     }
                     .swipeActions {

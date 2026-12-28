@@ -340,17 +340,23 @@ final class AppleMusicService: ObservableObject {
             let subscription = try await MusicSubscription.current
             canCreate = subscription.canPlayCatalogContent
             statusText = canCreate
-                ? "已授权，有订阅，可以建歌单"
+                ? "已授权，可建歌单"
                 : "已授权，但没有 Apple Music 订阅，建不了歌单"
         } catch {
             canCreate = false
-            statusText = "授权成功但读不到订阅状态：\(Self.describe(error))。自签安装可能缺 MusicKit entitlement"
+            statusText = "已授权，订阅状态暂时读不到，稍后再试"
         }
     }
 
+    /// Plain-language error for the UI: no domains, no
+    /// codes, no English framework names.
     static func describe(_ error: Error) -> String {
-        let ns = error as NSError
-        return "\(error.localizedDescription)（\(ns.domain) \(ns.code)）"
+        let text = error.localizedDescription
+        if text.contains("MusicToken") || text.contains("developer token") {
+            return "当前签名用不了曲库直连"
+        }
+        if (error as? URLError) != nil { return "网络连不上" }
+        return text
     }
 
     private func searchMusicKit(_ term: String) async throws -> [CatalogSong] {
@@ -381,6 +387,17 @@ final class AppleMusicService: ObservableObject {
     /// the account region's id before adding.
     static var preferredStorefront: String {
         (SKPaymentQueue.default().storefront?.countryCode ?? "US").uppercased()
+    }
+    static var storefrontName: String {
+        switch preferredStorefront {
+        case "US": return "美区"
+        case "CN": return "国区"
+        case "TW": return "台区"
+        case "HK": return "港区"
+        case "JP": return "日区"
+        case "SG": return "新加坡区"
+        default: return "\(preferredStorefront) 区"
+        }
     }
     static var allStorefronts: [String] {
         var ordered = [preferredStorefront]
@@ -477,11 +494,10 @@ final class AppleMusicService: ObservableObject {
             do {
                 let songs = try await searchPublicCatalog(term, country: country)
                 useFallbackSearch = true
-                searchNote = "MusicKit 曲库搜索失败（\(Self.describe(musicKitError))），已切到公开曲库搜索（\(Self.preferredStorefront) 区优先）匹配；加入歌单走系统媒体库路线"
+                searchNote = "曲库走公开搜索，\(Self.storefrontName)优先"
                 return songs
             } catch {
-                throw ImportError.message(
-                    "曲库搜索失败：\(Self.describe(musicKitError))；公开搜索也失败：\(Self.describe(error))")
+                throw ImportError.message("曲库搜索暂时连不上，检查网络后再试")
             }
         }
     }
@@ -599,9 +615,9 @@ final class AppleMusicService: ObservableObject {
         do {
             let song = try await request.response().items.first
             if let song { songsByID[id] = song }
-            return (song, song == nil ? "id \(id) 在自己账号区曲库不存在" : nil)
+            return (song, song == nil ? "自己账号区曲库没有这首" : nil)
         } catch {
-            return (nil, "按 id 取歌失败：\(Self.describe(error))")
+            return (nil, "自己账号区取歌失败：\(Self.describe(error))")
         }
     }
 
@@ -611,18 +627,18 @@ final class AppleMusicService: ObservableObject {
         var kind = stage
         if let libraryError = error as? MusicLibrary.Error {
             switch libraryError {
-            case .permissionDenied: kind = "\(stage)：没权限（permissionDenied）"
-            case .unableToAddItem: kind = "\(stage)：加不进资料库（unableToAddItem）"
-            case .itemAlreadyAdded: kind = "\(stage)：已在资料库（itemAlreadyAdded）"
-            case .playlistNotInLibrary: kind = "\(stage)：歌单还没进资料库（playlistNotInLibrary）"
-            case .addToPlaylistFailed: kind = "\(stage)：加入歌单被拒（addToPlaylistFailed）"
-            case .createPlaylistFailed: kind = "\(stage)：建歌单被拒（createPlaylistFailed）"
-            case .editPlaylistFailed: kind = "\(stage)：编辑歌单被拒（editPlaylistFailed）"
-            case .unknown: kind = "\(stage)：未知错误（unknown）"
+            case .permissionDenied: kind = "\(stage)：没权限"
+            case .unableToAddItem: kind = "\(stage)：加不进资料库"
+            case .itemAlreadyAdded: kind = "\(stage)：已在资料库"
+            case .playlistNotInLibrary: kind = "\(stage)：歌单还没同步好"
+            case .addToPlaylistFailed: kind = "\(stage)：加入歌单被拒"
+            case .createPlaylistFailed: kind = "\(stage)：建歌单被拒"
+            case .editPlaylistFailed: kind = "\(stage)：编辑歌单被拒"
+            case .unknown: kind = "\(stage)：系统没给原因"
             @unknown default: kind = "\(stage)：资料库错误"
             }
         }
-        return "\(kind) — \(describe(error))"
+        return kind
     }
 
     /// Resolve a matched song to a MusicKit song in the
@@ -743,7 +759,7 @@ final class AppleMusicService: ObservableObject {
             MPMediaLibrary.requestAuthorization { continuation.resume(returning: $0) }
         }
         guard auth == .authorized else {
-            throw ImportError.message("媒体库没授权（状态 \(auth.rawValue)），到系统设置里打开媒体与 Apple Music 权限")
+            throw ImportError.message("媒体库没授权，到系统设置里打开媒体与 Apple Music 权限")
         }
         var outcome = CreateOutcome()
         var failureCounts: [String: (count: Int, example: String)] = [:]
@@ -761,7 +777,7 @@ final class AppleMusicService: ObservableObject {
                 resolved.append((index, id))
             } else {
                 recordFailure(index: index,
-                              reason: result.error ?? "\(Self.preferredStorefront) 区曲库找不到这首")
+                              reason: result.error ?? "\(Self.storefrontName)曲库找不到这首")
             }
             progress(index + 1, items.count)
         }
@@ -770,7 +786,7 @@ final class AppleMusicService: ObservableObject {
                 .map { "\($0.key)（\($0.value.count) 首）" }
                 .joined(separator: "；")
             throw ImportError.message(
-                "一首歌都没能在 \(Self.preferredStorefront) 区曲库对上 id，没建歌单。\(summary)")
+                "一首歌都没能在\(Self.storefrontName)曲库对上，没建歌单。\(summary)")
         }
         let metadata = MPMediaPlaylistCreationMetadata(name: name)
         let playlist: MPMediaPlaylist
@@ -796,8 +812,8 @@ final class AppleMusicService: ObservableObject {
         for entry in resolved {
             let failure: String? = await withCheckedContinuation { continuation in
                 playlist.addItem(withProductID: entry.productID) { error in
-                    continuation.resume(returning: error.map {
-                        "加入歌单失败（\(Self.preferredStorefront) 区 id \(entry.productID)）：\(Self.describe($0))"
+                    continuation.resume(returning: error.map { _ in
+                        "加入歌单被拒（\(Self.storefrontName)）"
                     })
                 }
             }

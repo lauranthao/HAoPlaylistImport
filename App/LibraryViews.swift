@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UIKit
 
@@ -90,13 +91,30 @@ struct LibraryTab: View {
     @ObservedObject var store: LibraryStore
     @ObservedObject var player: PlayerEngine
     @State private var segment = 0
+    @State private var sortByCount = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     HStack {
-                        CircleIconButton(symbol: "line.3.horizontal")
+                        Menu {
+                            Button("刷新资料库", systemImage: "arrow.clockwise") {
+                                Task { await store.load() }
+                            }
+                            Button("随机播放全部", systemImage: "shuffle") {
+                                if let song = store.songs.randomElement() {
+                                    player.shuffle = true
+                                    player.play(song, in: store.songs)
+                                }
+                            }
+                            Toggle("按歌曲数排序", isOn: $sortByCount)
+                        } label: {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.headline).foregroundStyle(.primary)
+                                .frame(width: 44, height: 44)
+                                .background(Color.secondary.opacity(0.16), in: Circle())
+                        }
                         Spacer()
                         Picker("", selection: $segment) {
                             Text("歌单").tag(0)
@@ -114,7 +132,7 @@ struct LibraryTab: View {
                     }
                     .padding(.horizontal)
                     if !store.note.isEmpty {
-                        Text(store.note).font(.caption).foregroundStyle(.orange)
+                        Text(store.note).font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal)
                     }
                     if segment == 0 { playlistGrid }
@@ -133,7 +151,7 @@ struct LibraryTab: View {
     private var playlistGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
                   spacing: 14) {
-            ForEach(store.playlists) { playlist in
+            ForEach(sortByCount ? store.playlists.sorted { $0.songs.count > $1.songs.count } : store.playlists) { playlist in
                 NavigationLink {
                     SongListPage(title: playlist.name, songs: playlist.songs,
                                  store: store, player: player)
@@ -159,7 +177,7 @@ struct LibraryTab: View {
     private var albumGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
                   spacing: 14) {
-            ForEach(store.albums) { album in
+            ForEach(sortByCount ? store.albums.sorted { $0.songs.count > $1.songs.count } : store.albums) { album in
                 NavigationLink {
                     SongListPage(title: album.title, songs: album.songs,
                                  store: store, player: player)
@@ -181,7 +199,7 @@ struct LibraryTab: View {
     private var artistGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
                   spacing: 14) {
-            ForEach(store.artists) { artist in
+            ForEach(sortByCount ? store.artists.sorted { $0.songs.count > $1.songs.count } : store.artists) { artist in
                 NavigationLink {
                     SongListPage(title: artist.name, songs: artist.songs,
                                  store: store, player: player)
@@ -247,14 +265,31 @@ struct SongListPage: View {
     var body: some View {
         List {
             Section {
-                Button {
-                    if let first = songs.first { player.play(first, in: songs) }
-                } label: {
-                    Label("播放全部（\(songs.count) 首）", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
+                HStack(spacing: 10) {
+                    Button {
+                        if let first = songs.first {
+                            player.shuffle = false
+                            player.play(first, in: songs)
+                        }
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        if let song = songs.randomElement() {
+                            player.shuffle = true
+                            player.play(song, in: songs)
+                        }
+                    } label: {
+                        Label("随机播放", systemImage: "shuffle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.borderedProminent)
                 .disabled(songs.isEmpty)
+                Text("\(songs.count) 首 · 总时长 \(timeText(songs.reduce(0) { $0 + $1.duration }))")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(songs) { song in
                 SongRow(song: song, store: store, player: player, list: songs)
@@ -389,39 +424,221 @@ struct TreasureTab: View {
     }
 }
 
-/// Recommended: public catalog chart search, playable by
-/// store id. No fake data: results come from the catalog.
+/// 推荐歌单: real most-played charts per storefront
+/// (Apple Marketing Tools), songs playable by store id,
+/// albums open their track list. Region switchable;
+/// defaults to the account storefront.
 struct RecommendedPage: View {
     @ObservedObject var store: LibraryStore
     @ObservedObject var player: PlayerEngine
     @ObservedObject var model: ImportModel
+    @State private var region = AppleMusicService.preferredStorefront
+    @State private var kind = 0
+    @State private var songs: [LibrarySong] = []
+    @State private var albums: [CatalogAlbum] = []
+    @State private var loading = true
+    @State private var error = ""
+
+    var body: some View {
+        List {
+            Section {
+                Picker("榜单", selection: $kind) {
+                    Text("热门歌曲").tag(0)
+                    Text("热门专辑").tag(1)
+                }
+                .pickerStyle(.segmented)
+                Picker("地区", selection: $region) {
+                    ForEach(Catalog.regions, id: \.code) { entry in
+                        Text(entry.name).tag(entry.code)
+                    }
+                }
+                .pickerStyle(.segmented)
+                if loading { ProgressView("加载榜单…") }
+                if !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                    Button("重试") { Task { await load() } }
+                }
+            }
+            if kind == 0 {
+                ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
+                    HStack(spacing: 10) {
+                        Text("\(index + 1)").font(.headline.bold())
+                            .foregroundStyle(index < 3 ? .pink : .secondary)
+                            .frame(width: 28)
+                        SongRow(song: song, store: store,
+                                player: player, list: songs)
+                    }
+                }
+            } else {
+                ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
+                    NavigationLink {
+                        AlbumTracksPage(album: album, region: region,
+                                        store: store, player: player)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("\(index + 1)").font(.headline.bold())
+                                .foregroundStyle(index < 3 ? .pink : .secondary)
+                                .frame(width: 28)
+                            AsyncImage(url: album.coverURL) { phase in
+                                if let image = phase.image {
+                                    image.resizable().scaledToFill()
+                                } else { Color.pink.opacity(0.14) }
+                            }
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(album.title).font(.subheadline.bold())
+                                    .lineLimit(1)
+                                Text("\(album.artist)\(album.year > 0 ? " · \(album.year)" : "")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("推荐歌单")
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
+        .task(id: "\(region)-\(kind)") { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        error = ""
+        do {
+            if kind == 0 {
+                songs = try await Catalog.chartSongs(country: region)
+            } else {
+                albums = try await Catalog.chartAlbums(country: region)
+            }
+        } catch {
+            self.error = "榜单加载失败，检查网络后再试"
+        }
+        loading = false
+    }
+}
+
+struct AlbumTracksPage: View {
+    var album: CatalogAlbum
+    var region: String
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var player: PlayerEngine
     @State private var songs: [LibrarySong] = []
     @State private var loading = true
     @State private var error = ""
 
     var body: some View {
         List {
-            if loading { ProgressView("加载推荐…") }
-            if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            Section {
+                VStack(spacing: 10) {
+                    AsyncImage(url: album.coverURL) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                        } else { Color.pink.opacity(0.14) }
+                    }
+                    .frame(width: 220, height: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    Text(album.title).font(.headline)
+                        .multilineTextAlignment(.center)
+                    Text("\(album.artist)\(album.year > 0 ? " · \(album.year)" : "")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        if let first = songs.first {
+                            player.play(first, in: songs)
+                        }
+                    } label: {
+                        Label("播放全部（\(songs.count) 首）",
+                              systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(songs.isEmpty)
+                }
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
+                if loading { ProgressView("加载歌曲…") }
+                if !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+            }
             ForEach(songs) { song in
                 SongRow(song: song, store: store, player: player, list: songs)
             }
         }
-        .navigationTitle("推荐歌单")
+        .navigationTitle("专辑")
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
         .task {
             do {
-                let found = try await model.appleMusic.search("热门歌曲")
-                songs = found.map {
-                    LibrarySong(id: $0.id, title: $0.title, artist: $0.artist,
-                                album: $0.album,
-                                duration: TimeInterval($0.durationMS) / 1000,
-                                storeID: $0.idsByStorefront[AppleMusicService.preferredStorefront] ?? $0.id,
-                                coverURL: $0.cover)
-                }
+                songs = try await Catalog.albumTracks(album, country: region)
+                if songs.isEmpty { error = "这张专辑在该区读不到歌曲" }
             } catch {
-                self.error = error.localizedDescription
+                self.error = "歌曲加载失败，检查网络后再试"
             }
+            loading = false
+        }
+    }
+}
+
+struct ArtistCatalogPage: View {
+    var artist: CatalogArtist
+    var region: String
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var player: PlayerEngine
+    @State private var songs: [LibrarySong] = []
+    @State private var albums: [CatalogAlbum] = []
+    @State private var loading = true
+
+    var body: some View {
+        List {
+            if loading { ProgressView("加载…") }
+            if !songs.isEmpty {
+                Section("热门歌曲") {
+                    ForEach(songs) { song in
+                        SongRow(song: song, store: store,
+                                player: player, list: songs)
+                    }
+                }
+            }
+            if !albums.isEmpty {
+                Section("专辑") {
+                    ForEach(albums) { album in
+                        NavigationLink {
+                            AlbumTracksPage(album: album, region: region,
+                                            store: store, player: player)
+                        } label: {
+                            HStack(spacing: 10) {
+                                AsyncImage(url: album.coverURL) { phase in
+                                    if let image = phase.image {
+                                        image.resizable().scaledToFill()
+                                    } else { Color.pink.opacity(0.14) }
+                                }
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(album.title)
+                                        .font(.subheadline.bold()).lineLimit(1)
+                                    Text(album.year > 0 ? "\(album.year)" : "")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !loading, songs.isEmpty, albums.isEmpty {
+                Text("该区读不到这位艺人的作品")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle(artist.name)
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
+        .task {
+            songs = (try? await Catalog.artistSongs(artist,
+                                                    country: region)) ?? []
+            albums = (try? await Catalog.artistAlbums(artist,
+                                                      country: region)) ?? []
             loading = false
         }
     }
@@ -432,7 +649,11 @@ struct CatalogSearchPage: View {
     @ObservedObject var player: PlayerEngine
     @ObservedObject var model: ImportModel
     @State private var term = ""
+    @State private var kind = 0
+    @State private var region = AppleMusicService.preferredStorefront
     @State private var songs: [LibrarySong] = []
+    @State private var albums: [CatalogAlbum] = []
+    @State private var artists: [CatalogArtist] = []
     @State private var searching = false
     @State private var error = ""
     @FocusState private var focused: Bool
@@ -441,7 +662,7 @@ struct CatalogSearchPage: View {
         List {
             Section {
                 HStack {
-                    TextField("歌曲、专辑、歌单", text: $term)
+                    TextField("歌曲、专辑、艺人", text: $term)
                         .focused($focused)
                         .submitLabel(.search)
                         .onSubmit { Task { await search() } }
@@ -451,10 +672,73 @@ struct CatalogSearchPage: View {
                     }
                     .disabled(searching || term.isEmpty)
                 }
-                if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+                Picker("类型", selection: $kind) {
+                    Text("歌曲").tag(0)
+                    Text("专辑").tag(1)
+                    Text("艺人").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: kind) {
+                    if !term.isEmpty { Task { await search() } }
+                }
+                Picker("地区", selection: $region) {
+                    ForEach(Catalog.regions, id: \.code) { entry in
+                        Text(entry.name).tag(entry.code)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text("歌单搜索公开接口不开放，当前搜不了；找歌单可看推荐歌单榜单。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
             }
-            ForEach(songs) { song in
-                SongRow(song: song, store: store, player: player, list: songs)
+            if kind == 0 {
+                ForEach(songs) { song in
+                    SongRow(song: song, store: store,
+                            player: player, list: songs)
+                }
+            } else if kind == 1 {
+                ForEach(albums) { album in
+                    NavigationLink {
+                        AlbumTracksPage(album: album, region: region,
+                                        store: store, player: player)
+                    } label: {
+                        HStack(spacing: 10) {
+                            AsyncImage(url: album.coverURL) { phase in
+                                if let image = phase.image {
+                                    image.resizable().scaledToFill()
+                                } else { Color.pink.opacity(0.14) }
+                            }
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(album.title).font(.subheadline.bold())
+                                    .lineLimit(1)
+                                Text("\(album.artist)\(album.year > 0 ? " · \(album.year)" : "")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            } else {
+                ForEach(artists) { artist in
+                    NavigationLink {
+                        ArtistCatalogPage(artist: artist, region: region,
+                                          store: store, player: player)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title).foregroundStyle(.pink)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(artist.name).font(.subheadline.bold())
+                                Text(artist.genre).font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -471,18 +755,30 @@ struct CatalogSearchPage: View {
     private func search() async {
         searching = true
         defer { searching = false }
+        error = ""
         do {
-            let found = try await model.appleMusic.search(term)
-            songs = found.map {
-                LibrarySong(id: $0.id, title: $0.title, artist: $0.artist,
-                            album: $0.album,
-                            duration: TimeInterval($0.durationMS) / 1000,
-                            storeID: $0.idsByStorefront[AppleMusicService.preferredStorefront] ?? $0.id,
-                            coverURL: $0.cover)
+            switch kind {
+            case 1:
+                albums = try await Catalog.searchAlbums(term, country: region)
+                if albums.isEmpty { error = "没搜到专辑" }
+            case 2:
+                artists = try await Catalog.searchArtists(term, country: region)
+                if artists.isEmpty { error = "没搜到艺人" }
+            default:
+                let found = try await model.appleMusic.search(term)
+                songs = found.map {
+                    LibrarySong(
+                        id: $0.id, title: $0.title, artist: $0.artist,
+                        album: $0.album,
+                        duration: TimeInterval($0.durationMS) / 1000,
+                        storeID: $0.idsByStorefront[
+                            AppleMusicService.preferredStorefront] ?? $0.id,
+                        coverURL: $0.cover)
+                }
+                if songs.isEmpty { error = "没搜到" }
             }
-            error = songs.isEmpty ? "没搜到" : ""
         } catch {
-            self.error = error.localizedDescription
+            self.error = "搜索失败，检查网络后再试"
         }
     }
 }
@@ -494,11 +790,37 @@ struct MergePage: View {
     @State private var busy = false
     @State private var result = ""
     @State private var error = ""
+    @State private var filter = ""
+
+    private var shown: [LibraryPlaylist] {
+        filter.isEmpty ? store.playlists
+            : store.playlists.filter {
+                $0.name.localizedCaseInsensitiveContains(filter)
+            }
+    }
+    private var preview: (unique: Int, duplicate: Int, noID: Int) {
+        var seen = Set<String>(); var dup = 0; var noID = 0
+        for playlist in store.playlists where selected.contains(playlist.id) {
+            for song in playlist.songs {
+                if song.storeID.isEmpty || song.storeID == "0" { noID += 1 }
+                else if !seen.insert(song.storeID).inserted { dup += 1 }
+            }
+        }
+        return (seen.count, dup, noID)
+    }
 
     var body: some View {
         List {
             Section("选要合并的歌单（至少两个）") {
-                ForEach(store.playlists) { playlist in
+                TextField("搜歌单", text: $filter)
+                HStack {
+                    Button("全选") {
+                        selected = Set(store.playlists.map(\.id))
+                    }
+                    Spacer()
+                    Button("清空") { selected = [] }
+                }
+                ForEach(shown) { playlist in
                     Button {
                         if selected.contains(playlist.id) {
                             selected.remove(playlist.id)
@@ -519,13 +841,28 @@ struct MergePage: View {
                     }
                     .buttonStyle(.plain)
                 }
+                if store.loaded, store.playlists.isEmpty {
+                    Text("资料库里还没有歌单，先迁移一个再合并。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("新歌单名") {
                 TextField("合并歌单", text: $name)
+                if selected.count >= 2 {
+                    Text("合并后 \(preview.unique) 首"
+                         + (preview.duplicate > 0 ? "，重复 \(preview.duplicate) 首会跳过" : "")
+                         + (preview.noID > 0 ? "，\(preview.noID) 首缺曲库 id 加不了" : ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if store.playlists.contains(where: { $0.name == name }) {
+                    Text("已有同名歌单，合并会再建一个同名的。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button(busy ? "合并中…" : "合并成一个歌单") {
                     Task { await merge() }
                 }
-                .disabled(busy || selected.count < 2 || name.isEmpty)
+                .disabled(busy || selected.count < 2 || name.isEmpty
+                          || preview.unique == 0)
                 if !result.isEmpty { Text(result).foregroundStyle(.green) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }
@@ -547,7 +884,7 @@ struct MergePage: View {
                 + (outcome.skipped > 0 ? "，跳过 \(outcome.skipped) 首（重复或缺曲库 id）" : "")
             selected = []
         } catch {
-            self.error = error.localizedDescription
+            self.error = "合并没成功，稍后再试"
         }
     }
 }
@@ -556,16 +893,49 @@ struct CoverWallPage: View {
     @ObservedObject var store: LibraryStore
     @ObservedObject var player: PlayerEngine
     @State private var picked: LibrarySong?
+    @State private var filter = ""
+
+    /// One cover per album, not per song.
+    private var covers: [LibrarySong] {
+        var seen = Set<String>()
+        var list: [LibrarySong] = []
+        for song in store.songs {
+            let key = "\(song.album)|\(song.artist)"
+            if seen.insert(key).inserted { list.append(song) }
+        }
+        if filter.isEmpty { return list }
+        return list.filter {
+            $0.album.localizedCaseInsensitiveContains(filter)
+                || $0.artist.localizedCaseInsensitiveContains(filter)
+                || $0.title.localizedCaseInsensitiveContains(filter)
+        }
+    }
 
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
-                                GridItem(.flexible())], spacing: 10) {
-                ForEach(store.songs) { song in
-                    Button { picked = song } label: {
-                        SongCover(song: song, store: store, size: 104)
+            VStack(spacing: 12) {
+                TextField("搜专辑 / 艺人", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                if covers.isEmpty {
+                    Text(store.loaded
+                         ? "资料库里还没有封面，先导入或添加几首歌。"
+                         : "读取资料库中…")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
+                                    GridItem(.flexible())], spacing: 10) {
+                    ForEach(covers) { song in
+                        Button { picked = song } label: {
+                            VStack(spacing: 4) {
+                                SongCover(song: song, store: store, size: 104)
+                                Text(song.album.isEmpty ? song.title : song.album)
+                                    .font(.caption2).foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .frame(width: 104)
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding()
@@ -574,30 +944,95 @@ struct CoverWallPage: View {
         .navigationTitle("音乐封面")
         .task { if !store.loaded { await store.load() } }
         .sheet(item: $picked) { song in
-            VStack(spacing: 16) {
-                SongCover(song: song, store: store, size: 260)
-                Text(song.title).font(.headline)
-                Text("\(song.artist) · \(song.album)")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let image = store.artwork(for: song) {
-                    ShareLink(item: Image(uiImage: image),
-                              preview: SharePreview(song.title,
-                                                    image: Image(uiImage: image))) {
-                        Label("保存 / 分享封面", systemImage: "square.and.arrow.down")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    Text("这首没有封面图").font(.caption).foregroundStyle(.secondary)
-                }
-                Button("播放这首") {
-                    player.play(song, in: store.songs)
-                    picked = nil
-                }
-                Spacer()
+            CoverDetail(song: song, store: store, player: player)
+        }
+    }
+}
+
+struct CoverDetail: View {
+    var song: LibrarySong
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var player: PlayerEngine
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var note = ""
+    @State private var saving = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+                    .frame(width: 280, height: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            } else {
+                SongCover(song: song, store: store, size: 280)
             }
-            .padding()
-            .presentationDetents([.medium, .large])
+            Text(song.album.isEmpty ? song.title : song.album)
+                .font(.headline).multilineTextAlignment(.center)
+            Text("\(song.artist) · \(song.title)")
+                .font(.caption).foregroundStyle(.secondary)
+            if !note.isEmpty {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
+            if let image {
+                Button {
+                    Task { await save(image) }
+                } label: {
+                    Label(saving ? "保存中…" : "保存到相册",
+                          systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saving)
+                ShareLink(item: Image(uiImage: image),
+                          preview: SharePreview(song.title,
+                                                image: Image(uiImage: image))) {
+                    Label("分享封面", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+            Button("播放这首") {
+                player.play(song, in: store.songs)
+                dismiss()
+            }
+            Spacer()
+        }
+        .padding()
+        .presentationDetents([.medium, .large])
+        .task { await loadHighRes() }
+    }
+
+    private func loadHighRes() async {
+        if let url = song.coverURL {
+            let high = URL(string: url.absoluteString.replacingOccurrences(
+                of: "600x600", with: "1200x1200")
+                .replacingOccurrences(of: "100x100", with: "1200x1200"))
+            if let high, let data = try? await Net.data(high),
+               let loaded = UIImage(data: data) {
+                image = loaded
+                return
+            }
+        }
+        image = store.artwork(for: song)
+        if image == nil { note = "这首没有封面图" }
+    }
+
+    private func save(_ image: UIImage) async {
+        saving = true
+        defer { saving = false }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            note = "相册没授权，到系统设置里打开照片权限"
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }
+            note = "已保存到相册"
+        } catch {
+            note = "保存失败，稍后再试"
         }
     }
 }
@@ -607,17 +1042,40 @@ struct CoverWallPage: View {
 struct MemoriesTab: View {
     @ObservedObject var store: LibraryStore
     @ObservedObject var player: PlayerEngine
+    @State private var showTop = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
                     HStack {
-                        CircleIconButton(symbol: "slider.horizontal.3")
+                        Menu {
+                            Button("最近播放", systemImage: "clock") {
+                                showTop = false
+                            }
+                            Button("播放最多", systemImage: "flame") {
+                                showTop = true
+                            }
+                            Button("刷新", systemImage: "arrow.clockwise") {
+                                Task { await store.load() }
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.headline).foregroundStyle(.primary)
+                                .frame(width: 44, height: 44)
+                                .background(Color.secondary.opacity(0.16),
+                                            in: Circle())
+                        }
                         Spacer()
                         Text("音乐回忆").font(.headline)
                         Spacer()
-                        CircleIconButton(symbol: "square.and.arrow.up")
+                        ShareLink(item: summaryText) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.headline).foregroundStyle(.primary)
+                                .frame(width: 44, height: 44)
+                                .background(Color.secondary.opacity(0.16),
+                                            in: Circle())
+                        }
                     }
                     .padding(.horizontal)
 
@@ -637,7 +1095,10 @@ struct MemoriesTab: View {
                                 in: RoundedRectangle(cornerRadius: 22))
                     .padding(.horizontal)
 
-                    memorySection(title: "最近播放", songs: Array(store.recentlyPlayed.prefix(12)),
+                    statsCard
+                    memorySection(title: showTop ? "播放最多" : "最近播放",
+                                  songs: Array((showTop ? store.favorites
+                                                : store.recentlyPlayed).prefix(12)),
                                   colors: [.blue.opacity(0.3), .purple.opacity(0.3)])
                     memorySection(title: "最爱歌曲", songs: Array(store.favorites.prefix(12)),
                                   colors: [.pink.opacity(0.35), .purple.opacity(0.25)])
@@ -649,6 +1110,84 @@ struct MemoriesTab: View {
             .task { if !store.loaded { await store.load() } }
             .refreshable { await store.load() }
         }
+    }
+
+    private var totalPlays: Int { store.songs.reduce(0) { $0 + $1.playCount } }
+    private var totalDuration: TimeInterval {
+        store.songs.reduce(0) { $0 + $1.duration }
+    }
+    private var topArtist: (name: String, plays: Int)? {
+        var counts: [String: Int] = [:]
+        for song in store.songs where !song.artist.isEmpty {
+            counts[song.artist, default: 0] += max(song.playCount, 1)
+        }
+        return counts.max { $0.value < $1.value }
+            .map { ($0.key, $0.value) }
+    }
+    private var topGenre: String? {
+        var counts: [String: Int] = [:]
+        for song in store.songs where !song.genre.isEmpty {
+            counts[song.genre, default: 0] += 1
+        }
+        return counts.max { $0.value < $1.value }?.key
+    }
+    /// Weighted average release year -> 音乐年龄 decade.
+    private var musicAge: (decade: String, share: Int)? {
+        let dated = store.songs.filter { $0.year > 1900 }
+        guard dated.count >= 5 else { return nil }
+        var counts: [Int: Int] = [:]
+        for song in dated {
+            counts[song.year / 10 * 10, default: 0] += max(song.playCount, 1)
+        }
+        let total = counts.values.reduce(0, +)
+        guard let top = counts.max(by: { $0.value < $1.value }), total > 0
+        else { return nil }
+        return ("\(top.key) 年代", top.value * 100 / total)
+    }
+    private var summaryText: String {
+        var lines = ["我的音乐回忆",
+                     "资料库 \(store.songs.count) 首 · \(store.albums.count) 专辑 · \(store.artists.count) 艺人 · \(store.playlists.count) 歌单",
+                     "累计播放 \(totalPlays) 次"]
+        if let top = topArtist { lines.append("最常听：\(top.name)") }
+        if let age = musicAge {
+            lines.append("音乐年龄：\(age.decade)（\(age.share)%）")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private var statsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("听歌统计").font(.title3.bold()).foregroundStyle(.pink)
+            HStack {
+                stat("\(totalPlays)", "累计播放")
+                stat(String(format: "%.1f 小时", totalDuration / 3600),
+                     "资料库时长")
+                stat("\(store.favorites.count)", "最爱歌曲")
+            }
+            if let top = topArtist {
+                LabeledContent("最常听艺人",
+                               value: "\(top.name) · \(top.plays) 次")
+                    .font(.subheadline)
+            }
+            if let genre = topGenre {
+                LabeledContent("最常听风格", value: genre)
+                    .font(.subheadline)
+            }
+            if let age = musicAge {
+                LabeledContent("音乐年龄",
+                               value: "\(age.decade) · \(age.share)%")
+                    .font(.subheadline)
+            } else if store.loaded {
+                Text("音乐年龄：样本不足（有年份的歌太少）")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(LinearGradient(
+            colors: [.pink.opacity(0.25), .orange.opacity(0.18)],
+            startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 22))
+        .padding(.horizontal)
     }
 
     private func stat(_ value: String, _ label: String) -> some View {
@@ -773,8 +1312,14 @@ struct PlayerPage: View {
                         Text(song.artist).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
-                    CircleIconButton(symbol: song.rating >= 4 ? "star.fill" : "star")
-                    CircleIconButton(symbol: "repeat")
+                    CircleIconButton(symbol: player.isStarred(song)
+                                     ? "star.fill" : "star") {
+                        player.toggleStar(song)
+                    }
+                    CircleIconButton(symbol: player.repeatMode == .one
+                                     ? "repeat.1" : "repeat") {
+                        player.cycleRepeat()
+                    }
                 }
             }
         }
@@ -801,8 +1346,14 @@ struct PlayerPage: View {
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                CircleIconButton(symbol: "star")
-                CircleIconButton(symbol: "repeat")
+                CircleIconButton(symbol: player.isStarred(song)
+                                 ? "star.fill" : "star") {
+                    player.toggleStar(song)
+                }
+                CircleIconButton(symbol: player.repeatMode == .one
+                                 ? "repeat.1" : "repeat") {
+                    player.cycleRepeat()
+                }
             }
             .onTapGesture { showLyrics = false }
         }
@@ -907,8 +1458,15 @@ struct PlayerPage: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Image(systemName: "slider.horizontal.3")
-                        .foregroundStyle(.secondary)
+                    Text(player.repeatMode == .off ? ""
+                         : player.repeatMode.rawValue)
+                        .font(.caption)
+                    Button { player.shuffle.toggle() } label: {
+                        Image(systemName: "shuffle")
+                            .foregroundStyle(player.shuffle
+                                             ? AnyShapeStyle(.pink)
+                                             : AnyShapeStyle(.secondary))
+                    }
                 }
                 .foregroundStyle(.secondary)
             }

@@ -2,6 +2,7 @@ import Foundation
 import MediaPlayer
 import SwiftUI
 import UIKit
+import WidgetKit
 
 /// One playable song, from the user's library or from the
 /// catalog (store id). Library songs keep their media
@@ -17,6 +18,8 @@ struct LibrarySong: Identifiable, Equatable {
     var playCount: Int = 0
     var lastPlayed: Date?
     var rating: Int = 0
+    var genre: String = ""
+    var year: Int = 0
 
     static func == (lhs: LibrarySong, rhs: LibrarySong) -> Bool { lhs.id == rhs.id }
 }
@@ -114,6 +117,24 @@ final class LibraryStore: ObservableObject {
         }.sorted { $0.name < $1.name }
 
         loaded = true
+        syncWidget()
+    }
+
+    func syncWidget(current: LibrarySong? = nil, isPlaying: Bool? = nil) {
+        var snapshot = WidgetShared.load()
+        snapshot.songCount = songs.count
+        snapshot.albumCount = albums.count
+        snapshot.artistCount = artists.count
+        snapshot.playlistCount = playlists.count
+        snapshot.recentTitles = recentlyPlayed.prefix(5).map(\.title)
+        if let current {
+            snapshot.title = current.title
+            snapshot.artist = current.artist
+            snapshot.album = current.album
+        }
+        if let isPlaying { snapshot.isPlaying = isPlaying }
+        WidgetShared.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     static func song(from item: MPMediaItem) -> LibrarySong {
@@ -127,7 +148,11 @@ final class LibraryStore: ObservableObject {
             coverURL: nil,
             playCount: item.playCount,
             lastPlayed: item.lastPlayedDate,
-            rating: item.rating)
+            rating: item.rating,
+            genre: item.genre ?? "",
+            year: item.releaseDate.map {
+                Calendar.current.component(.year, from: $0)
+            } ?? 0)
     }
 
     var recentlyPlayed: [LibrarySong] {
@@ -136,7 +161,8 @@ final class LibraryStore: ObservableObject {
     }
 
     var favorites: [LibrarySong] {
-        let rated = songs.filter { $0.rating >= 4 }
+        let starred = PlayerEngine.starredIDs
+        let rated = songs.filter { $0.rating >= 4 || starred.contains($0.id) }
         let pool = rated.isEmpty ? songs.filter { $0.playCount > 0 } : rated
         return pool.sorted { $0.playCount > $1.playCount }
     }
@@ -156,6 +182,8 @@ final class LibraryStore: ObservableObject {
                     skipped += 1
                 } else if seen.insert(song.storeID).inserted {
                     ids.append(song.storeID)
+                } else {
+                    skipped += 1
                 }
             }
         }
@@ -200,6 +228,34 @@ final class PlayerEngine: ObservableObject {
     @Published var isPlaying = false
     @Published var position: TimeInterval = 0
     @Published var error = ""
+    @Published var repeatMode: RepeatMode = .off
+    @Published var shuffle = false
+    @Published var starredVersion = 0
+
+    enum RepeatMode: String, CaseIterable {
+        case off = "关闭", all = "循环全部", one = "单曲循环"
+    }
+
+    static var starredIDs: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: "starredSongs") ?? [])
+    }
+
+    func isStarred(_ song: LibrarySong) -> Bool {
+        _ = starredVersion
+        return song.rating >= 4 || Self.starredIDs.contains(song.id)
+    }
+
+    func toggleStar(_ song: LibrarySong) {
+        var ids = Self.starredIDs
+        if ids.contains(song.id) { ids.remove(song.id) }
+        else { ids.insert(song.id) }
+        UserDefaults.standard.set(Array(ids), forKey: "starredSongs")
+        starredVersion += 1
+    }
+
+    private var playStartedAt = Date()
+    private var scrobbledCurrent = false
+    weak var store: LibraryStore?
 
     private let player = MPMusicPlayerController.applicationQueuePlayer
     private var timer: Timer?
@@ -227,6 +283,7 @@ final class PlayerEngine: ObservableObject {
         anchorPosition = player.currentPlaybackTime
         anchorDate = Date()
         position = anchorPosition
+        store?.syncWidget(current: current, isPlaying: isPlaying)
     }
 
     private func syncItem() {
@@ -241,6 +298,16 @@ final class PlayerEngine: ObservableObject {
 
     func play(_ song: LibrarySong, in list: [LibrarySong]) {
         error = ""
+        if UserDefaults.standard.string(forKey: "playMode") == "Apple Music",
+           !song.storeID.isEmpty, song.storeID != "0",
+           let url = URL(string:
+               "https://music.apple.com/\(AppleMusicService.preferredStorefront.lowercased())/song/\(song.storeID)") {
+            queue = list.isEmpty ? [song] : list
+            index = queue.firstIndex(of: song) ?? 0
+            current = song
+            UIApplication.shared.open(url)
+            return
+        }
         queue = list.isEmpty ? [song] : list
         index = queue.firstIndex(of: song) ?? 0
         current = song
@@ -285,6 +352,26 @@ final class PlayerEngine: ObservableObject {
                 }
                 self.player.play()
                 self.isPlaying = true
+                self.playStartedAt = Date()
+                self.scrobbledCurrent = false
+                if let song = self.current {
+                    LastFMService.shared.nowPlaying(
+                        title: song.title, artist: song.artist,
+                        album: song.album, duration: song.duration)
+                    if let image = self.store?.artwork(for: song) {
+                        WidgetShared.saveCover(
+                            image.jpegData(compressionQuality: 0.8))
+                    } else if let url = song.coverURL {
+                        Task {
+                            if let data = try? await Net.data(url) {
+                                WidgetShared.saveCover(data)
+                                WidgetCenter.shared.reloadAllTimelines()
+                            }
+                        }
+                    }
+                }
+                self.store?.syncWidget(current: self.current,
+                                       isPlaying: true)
                 self.anchorPosition = 0
                 self.anchorDate = Date()
                 self.position = 0
@@ -312,6 +399,16 @@ final class PlayerEngine: ObservableObject {
                     } else {
                         self.position = computed
                     }
+                    if let current = self.current, current.duration > 30,
+                       !self.scrobbledCurrent,
+                       self.position >= min(current.duration / 2, 240) {
+                        self.scrobbledCurrent = true
+                        LastFMService.shared.scrobble(
+                            title: current.title, artist: current.artist,
+                            album: current.album,
+                            duration: current.duration,
+                            startedAt: self.playStartedAt)
+                    }
                     if let current = self.current, current.duration > 0,
                        self.position >= current.duration - 0.3 {
                         self.next()
@@ -325,11 +422,13 @@ final class PlayerEngine: ObservableObject {
         if isPlaying {
             player.pause()
             isPlaying = false
+            store?.syncWidget(current: current, isPlaying: false)
             anchorPosition = position
             anchorDate = Date()
         } else {
             player.play()
             isPlaying = true
+            store?.syncWidget(current: current, isPlaying: true)
             anchorDate = Date()
             startTimer()
         }
@@ -337,14 +436,32 @@ final class PlayerEngine: ObservableObject {
 
     func next() {
         guard !queue.isEmpty else { return }
+        if repeatMode == .one, let current {
+            play(current, in: queue)
+            return
+        }
+        if shuffle, queue.count > 1 {
+            var pick = index
+            while pick == index { pick = Int.random(in: queue.indices) }
+            play(queue[pick], in: queue)
+            return
+        }
         let nextIndex = index + 1
         if nextIndex < queue.count {
             play(queue[nextIndex], in: queue)
+        } else if repeatMode == .all {
+            play(queue[0], in: queue)
         } else {
             player.stop()
             isPlaying = false
             position = 0
+            store?.syncWidget(current: current, isPlaying: false)
         }
+    }
+
+    func cycleRepeat() {
+        repeatMode = repeatMode == .off ? .all
+            : repeatMode == .all ? .one : .off
     }
 
     func previous() {

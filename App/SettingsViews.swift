@@ -1,5 +1,7 @@
+import PhotosUI
 import SwiftUI
 import UIKit
+import WidgetKit
 
 /// Appearance + background theme, shared by the root view
 /// and the settings pages. Stored in UserDefaults through
@@ -26,6 +28,8 @@ enum ThemeChoice: String, CaseIterable {
 
 struct SettingsTab: View {
     @ObservedObject var model: ImportModel
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var player: PlayerEngine
     @AppStorage("profileName") private var profileName = ""
     @AppStorage("profileMotto") private var profileMotto = ""
     @AppStorage("settingsIconStyle") private var iconStyle = "彩色"
@@ -60,7 +64,7 @@ struct SettingsTab: View {
                                    value: "Apple Music")
                     }
                     NavigationLink {
-                        PreferencesPage(model: model)
+                        PreferencesPage(model: model, player: player)
                     } label: {
                         settingRow(symbol: "gearshape.fill", color: .gray,
                                    title: "偏好配置", value: "")
@@ -72,7 +76,7 @@ struct SettingsTab: View {
                                    title: "背景主题", value: "")
                     }
                     NavigationLink {
-                        WidgetPage()
+                        WidgetPage(store: store, player: player)
                     } label: {
                         settingRow(symbol: "square.grid.2x2.fill", color: .orange,
                                    title: "桌面组件", value: "")
@@ -98,7 +102,7 @@ struct SettingsTab: View {
                 }
                 Section {
                     VStack(spacing: 2) {
-                        Text("版本 0.1.0 build 6").font(.caption)
+                        Text("版本 0.1.0 build 7").font(.caption)
                         Text("全部功能免费，无会员、无内购、无付费墙。")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("发行人：HAo Studio")
@@ -152,9 +156,11 @@ struct ProfilePage: View {
 
 struct MusicServicesPage: View {
     @ObservedObject var model: ImportModel
-    @AppStorage("lastfmUser") private var lastfmUser = ""
-    @AppStorage("lastfmEnabled") private var lastfmEnabled = false
+    @ObservedObject private var lastfm = LastFMService.shared
     @AppStorage("playMode") private var playMode = "本应用"
+    @Environment(\.openURL) private var openURL
+    @State private var keyInput = ""
+    @State private var secretInput = ""
 
     var body: some View {
         List {
@@ -185,17 +191,63 @@ struct MusicServicesPage: View {
                         .background(.red, in: Circle())
                     Text("Last.fm")
                     Spacer()
-                    Text(lastfmUser.isEmpty ? "未连接" : lastfmUser)
+                    Text(lastfm.connected
+                         ? (lastfm.username.isEmpty ? "已连接" : lastfm.username)
+                         : "未连接")
                         .foregroundStyle(.secondary)
                 }
-                TextField("Last.fm 用户名", text: $lastfmUser)
+                Text("用你自己的 API Key 记录播放（Scrobble）。在 last.fm/api/account/create 免费申请，Key 和 Secret 只存在本机钥匙串。")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("API Key", text: $keyInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Toggle("记录播放（Scrobble）", isOn: $lastfmEnabled)
-                Text("填用户名后可在 Last.fm 查看你的听歌记录；同步需要你在 Last.fm 授权，本应用不保存密码。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if !lastfmUser.isEmpty,
-                   let url = URL(string: "https://www.last.fm/user/\(lastfmUser)") {
+                SecureField("Shared Secret", text: $secretInput)
+                HStack {
+                    Button("保存 Key") {
+                        lastfm.apiKey = keyInput.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        lastfm.apiSecret = secretInput.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        lastfm.status = "已保存，点连接去 Last.fm 同意授权"
+                    }
+                    .disabled(keyInput.isEmpty || secretInput.isEmpty)
+                    Spacer()
+                    Link("申请 Key",
+                         destination: URL(string:
+                            "https://www.last.fm/api/account/create")!)
+                        .font(.caption)
+                }
+                if lastfm.connected {
+                    Toggle("记录播放（Scrobble）", isOn: $lastfm.enabled)
+                    if lastfm.pendingCount > 0 {
+                        Text("\(lastfm.pendingCount) 条记录待同步，下次播放成功时自动补发。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("断开 Last.fm", role: .destructive) {
+                        lastfm.disconnect()
+                    }
+                } else {
+                    Button("连接 Last.fm") {
+                        Task {
+                            if let url = await lastfm.beginConnect() {
+                                openURL(url)
+                            }
+                        }
+                    }
+                    Button("已在浏览器同意，完成连接") {
+                        Task { await lastfm.finishConnect() }
+                    }
+                }
+                if !lastfm.status.isEmpty {
+                    Text(lastfm.status).font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                TextField("Last.fm 用户名", text: $lastfm.username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !lastfm.username.isEmpty,
+                   let url = URL(string:
+                    "https://www.last.fm/user/\(lastfm.username)") {
                     Link("打开我的 Last.fm", destination: url)
                 }
             }
@@ -220,16 +272,22 @@ struct MusicServicesPage: View {
         }
         .navigationTitle("音乐服务")
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
-        .task { await model.appleMusic.refreshStatus() }
+        .task {
+            await model.appleMusic.refreshStatus()
+            keyInput = lastfm.apiKey
+            secretInput = lastfm.apiSecret
+        }
     }
 }
 
 struct PreferencesPage: View {
     @ObservedObject var model: ImportModel
+    @ObservedObject var player: PlayerEngine
     @AppStorage("appearance") private var appearance = "跟随系统"
     @AppStorage("settingsIconStyle") private var iconStyle = "彩色"
     @AppStorage("miniNextButton") private var miniNextButton = true
     @State private var cacheText = ""
+    @State private var iconNote = ""
 
     var body: some View {
         List {
@@ -240,14 +298,21 @@ struct PreferencesPage: View {
                     Text("深色").tag("深色")
                 }
                 .pickerStyle(.segmented)
-                HStack {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("App 图标")
-                    Spacer()
-                    Image(systemName: "music.note.list")
-                        .font(.title2).foregroundStyle(.pink)
-                        .frame(width: 44, height: 44)
-                        .background(Color.secondary.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 10))
+                    HStack(spacing: 12) {
+                        iconChoice(name: nil, label: "默认", color: .pink)
+                        iconChoice(name: "AltIconPurple", label: "紫色",
+                                   color: .purple)
+                        iconChoice(name: "AltIconTeal", label: "青色",
+                                   color: .teal)
+                        iconChoice(name: "AltIconDark", label: "黑色",
+                                   color: .black)
+                    }
+                    if !iconNote.isEmpty {
+                        Text(iconNote).font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -273,11 +338,21 @@ struct PreferencesPage: View {
                         .frame(width: 40, height: 40)
                         .background(Color.pink.opacity(0.14),
                                     in: RoundedRectangle(cornerRadius: 8))
-                    Text("午夜漫游")
+                    Text(player.current?.title ?? "还没播放")
+                        .lineLimit(1)
                     Spacer()
-                    Image(systemName: "play.fill")
+                    Button {
+                        player.toggle()
+                    } label: {
+                        Image(systemName: player.isPlaying
+                              ? "pause.fill" : "play.fill")
+                    }
+                    .disabled(player.current == nil)
                     if miniNextButton {
-                        Image(systemName: "forward.fill")
+                        Button { player.next() } label: {
+                            Image(systemName: "forward.fill")
+                        }
+                        .disabled(player.current == nil)
                     }
                 }
                 .padding(.vertical, 2)
@@ -290,7 +365,7 @@ struct PreferencesPage: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("通用") {
-                LabeledContent("语言", value: "简体中文")
+                LabeledContent("语言", value: "简体中文（当前仅简体）")
                 HStack {
                     Text("缓存")
                     Text(cacheText).foregroundStyle(.secondary)
@@ -302,6 +377,33 @@ struct PreferencesPage: View {
         .navigationTitle("偏好配置")
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
         .task { cacheText = Self.cacheSizeText() }
+    }
+
+    private func iconChoice(name: String?, label: String,
+                            color: Color) -> some View {
+        Button {
+            guard UIApplication.shared.supportsAlternateIcons else {
+                iconNote = "当前签名不支持换图标"
+                return
+            }
+            UIApplication.shared.setAlternateIconName(name) { error in
+                iconNote = error == nil ? "已换成\(label)图标"
+                    : "换图标失败，当前签名可能不支持"
+            }
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: "music.note")
+                    .font(.title3).foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+                    .background(color,
+                                in: RoundedRectangle(cornerRadius: 11))
+                    .overlay(RoundedRectangle(cornerRadius: 11)
+                        .stroke(UIApplication.shared.alternateIconName == name
+                                ? Color.pink : .clear, lineWidth: 2))
+                Text(label).font(.caption2).foregroundStyle(.primary)
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private static func cacheSizeText() -> String {
@@ -336,6 +438,17 @@ struct BackgroundThemePage: View {
     @AppStorage("bgIntensity") private var intensity = 0.6
     @AppStorage("bgRange") private var range = 0.6
     @AppStorage("bgTheme") private var theme = ThemeChoice.ember.rawValue
+    @AppStorage("bgCustomVersion") private var customVersion = 0
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var note = ""
+
+    static var customURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                           in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir,
+                                                 withIntermediateDirectories: true)
+        return dir.appendingPathComponent("custom-background.jpg")
+    }
 
     var body: some View {
         List {
@@ -356,6 +469,28 @@ struct BackgroundThemePage: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(!effect)
+                if style == "自定义背景" {
+                    PhotosPicker(selection: $pickedPhoto,
+                                 matching: .images) {
+                        Label(customVersion > 0 ? "换一张背景图" : "选一张背景图",
+                              systemImage: "photo")
+                    }
+                    .disabled(!effect)
+                    if customVersion > 0 {
+                        Button("去掉自定义背景", role: .destructive) {
+                            try? FileManager.default.removeItem(
+                                at: Self.customURL)
+                            customVersion = 0
+                            note = "已去掉，回到色彩渐变"
+                            style = "色彩渐变"
+                        }
+                    }
+                    Text("背景图只存在本机；色彩强度控制它有多明显，渐变范围控制铺多满。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section {
                 sliderRow(title: "色彩强度", value: $intensity)
@@ -393,6 +528,20 @@ struct BackgroundThemePage: View {
         }
         .navigationTitle("背景主题")
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
+        .onChange(of: pickedPhoto) { item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data),
+                   let jpeg = image.jpegData(compressionQuality: 0.85) {
+                    try? jpeg.write(to: Self.customURL, options: .atomic)
+                    customVersion += 1
+                    note = "背景图已保存，全应用生效"
+                } else {
+                    note = "这张图读不到，换一张试试"
+                }
+            }
+        }
     }
 
     private func sliderRow(title: String, value: Binding<Double>) -> some View {
@@ -410,6 +559,12 @@ struct BackgroundThemePage: View {
 }
 
 struct WidgetPage: View {
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var player: PlayerEngine
+    @State private var note = ""
+
+    private var snapshot: WidgetSnapshot { WidgetShared.load() }
+
     var body: some View {
         List {
             Section {
@@ -421,28 +576,54 @@ struct WidgetPage: View {
                             .background(Color.pink.opacity(0.14),
                                         in: RoundedRectangle(cornerRadius: 10))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("正在播放").font(.headline)
-                            Text("歌名 · 歌手").font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(snapshot.title.isEmpty
+                                 ? "正在播放" : snapshot.title)
+                                .font(.headline).lineLimit(1)
+                            Text(snapshot.title.isEmpty
+                                 ? "歌名 · 歌手"
+                                 : "\(snapshot.artist) · \(snapshot.album)")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                         Spacer()
-                        Image(systemName: "play.fill")
-                        Image(systemName: "forward.fill")
+                        Image(systemName: snapshot.isPlaying
+                              ? "waveform" : "pause.fill")
                     }
                     .padding(12)
                     .background(Color.secondary.opacity(0.10),
                                 in: RoundedRectangle(cornerRadius: 18))
-                    Text("桌面组件预览")
+                    Text("组件当前数据：资料库 \(snapshot.songCount) 首 · \(snapshot.playlistCount) 个歌单"
+                         + (snapshot.recentTitles.isEmpty ? ""
+                            : " · 最近 \(snapshot.recentTitles.prefix(2).joined(separator: "、"))"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            Section("怎么添加") {
+                Text("长按桌面空白处 → 左上角 + → 搜「HAo 歌单导入」→ 选小号或中号组件。锁屏组件在锁屏编辑里添加。点组件会回到本应用。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("立即同步组件数据") {
+                    store.syncWidget(current: player.current,
+                                     isPlaying: player.isPlaying)
+                    WidgetCenter.shared.reloadAllTimelines()
+                    note = WidgetShared.groupAvailable
+                        ? "已同步，桌面组件稍等几秒刷新"
+                        : "当前签名读不到共享区，组件可能只显示空状态"
+                }
+                if !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section {
-                Text("自签安装会剥掉组件需要的 App Group 权限，桌面组件装上也读不到播放状态，所以这一版不放假组件。等有正式签名再加。")
+                Text(WidgetShared.groupAvailable
+                     ? "组件数据来自本应用播放和资料库，每次播放、暂停、切歌都会同步。"
+                     : "当前安装签名剥掉了共享权限，组件装上也读不到播放状态，只会显示空状态；换正式签名后自动恢复。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("桌面组件")
         .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
+        .task { store.syncWidget(current: player.current,
+                                 isPlaying: player.isPlaying) }
     }
 }
 
@@ -494,7 +675,7 @@ struct AboutPage: View {
                 .listRowBackground(Color.clear)
             }
             Section {
-                LabeledContent("版本", value: "0.1.0 build 6")
+                LabeledContent("版本", value: "0.1.0 build 7")
                 LabeledContent("发行人", value: "HAo Studio")
                 Text("全部功能免费，无会员、无内购、无付费墙。")
                     .font(.caption).foregroundStyle(.secondary)
