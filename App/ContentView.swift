@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MatchRow: Identifiable {
     var id: UUID { source.id }
@@ -297,15 +298,15 @@ struct ContentView: View {
     @State private var selectedPlatform = "网易云"
     @FocusState private var inputFocused: Bool
 
-    private let platforms: [(name: String, symbol: String, color: Color)] = [
-        ("Spotify", "waveform.circle.fill", .green),
-        ("网易云", "cloud.fill", .red),
-        ("QQ音乐", "music.note.circle.fill", Color(red: 0.1, green: 0.75, blue: 0.35)),
-        ("酷狗", "headphones.circle.fill", .blue),
-        ("酷我", "play.circle.fill", .orange),
-        ("波点", "dot.radiowaves.left.and.right", .purple),
-        ("汽水", "bubbles.and.sparkles.fill", .teal),
-        ("文本", "text.alignleft", .gray),
+    private let platforms: [(name: String, symbol: String, color: Color, asset: String?)] = [
+        ("Spotify", "waveform.circle.fill", .green, "PlatformSpotify"),
+        ("网易云", "cloud.fill", .red, "PlatformNetease"),
+        ("QQ音乐", "music.note.circle.fill", Color(red: 0.1, green: 0.75, blue: 0.35), "PlatformQQ"),
+        ("酷狗", "headphones.circle.fill", .blue, "PlatformKugou"),
+        ("酷我", "play.circle.fill", .orange, "PlatformKuwo"),
+        ("波点", "dot.radiowaves.left.and.right", .purple, "PlatformBodian"),
+        ("汽水", "bubbles.and.sparkles.fill", .teal, "PlatformQishui"),
+        ("文本", "text.alignleft", .gray, nil),
     ]
 
     var body: some View {
@@ -361,9 +362,18 @@ struct ContentView: View {
                         ForEach(platforms, id: \.name) { platform in
                             Button { selectedPlatform = platform.name } label: {
                                 VStack(spacing: 6) {
-                                    Image(systemName: platform.symbol)
-                                        .font(.title2)
-                                        .foregroundStyle(platform.color)
+                                    if let asset = platform.asset, UIImage(named: asset) != nil {
+                                        Image(asset)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 42, height: 42)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    } else {
+                                        Image(systemName: platform.symbol)
+                                            .font(.title2)
+                                            .foregroundStyle(platform.color)
+                                            .frame(width: 42, height: 42)
+                                    }
                                     Text(platform.name).font(.caption.bold())
                                         .foregroundStyle(.primary)
                                 }
