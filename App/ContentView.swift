@@ -293,6 +293,126 @@ final class ImportModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = ImportModel()
+    @StateObject private var store = LibraryStore()
+    @StateObject private var player = PlayerEngine()
+    @State private var tab = 0
+    @State private var showPlayer = false
+    @AppStorage("appearance") private var appearance = "跟随系统"
+    @AppStorage("bgEffect") private var bgEffect = true
+    @AppStorage("bgIntensity") private var bgIntensity = 0.6
+    @AppStorage("bgTheme") private var bgTheme = ThemeChoice.ember.rawValue
+    @AppStorage("miniNextButton") private var miniNextButton = true
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            backgroundLayer
+            Group {
+                switch tab {
+                case 0: LibraryTab(store: store, player: player)
+                case 1: TreasureTab(store: store, player: player, model: model)
+                case 2: MemoriesTab(store: store, player: player)
+                default: SettingsTab(model: model)
+                }
+            }
+            VStack(spacing: 8) {
+                miniBar
+                bottomBar
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+        }
+        .tint(.pink)
+        .preferredColorScheme(appearance == "浅色" ? .light
+                              : appearance == "深色" ? .dark : nil)
+        .sheet(isPresented: $showPlayer) {
+            PlayerPage(player: player, store: store)
+        }
+        .task {
+            await model.appleMusic.refreshStatus()
+            await store.load()
+        }
+    }
+
+    private var backgroundLayer: some View {
+        ZStack {
+            Color(.systemBackground)
+            if bgEffect {
+                let colors = (ThemeChoice(rawValue: bgTheme) ?? .ember).colors
+                RadialGradient(colors: [colors[0].opacity(0.35 * bgIntensity), .clear],
+                               center: .topLeading, startRadius: 0, endRadius: 520)
+                RadialGradient(colors: [colors[1].opacity(0.30 * bgIntensity), .clear],
+                               center: .bottomTrailing, startRadius: 0, endRadius: 520)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private var miniBar: some View {
+        Button { if player.current != nil { showPlayer = true } } label: {
+            HStack(spacing: 10) {
+                if let song = player.current {
+                    SongCover(song: song, store: store, size: 38)
+                    Text(song.title).font(.subheadline.bold())
+                        .foregroundStyle(.primary).lineLimit(1)
+                    Spacer()
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.headline).foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    if miniNextButton {
+                        Button { player.next() } label: {
+                            Image(systemName: "forward.fill")
+                                .font(.headline).foregroundStyle(.primary)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Spacer()
+                    Image(systemName: "waveform").foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 54)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.08)))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var bottomBar: some View {
+        HStack {
+            tabButton(0, "资料库", "music.note.house.fill")
+            tabButton(1, "宝藏库", "square.grid.2x2.fill")
+            tabButton(2, "音乐回忆", "chart.bar.fill")
+            tabButton(3, "设置", "gearshape.fill")
+        }
+        .padding(6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.08)))
+    }
+
+    private func tabButton(_ index: Int, _ title: String, _ symbol: String) -> some View {
+        Button { tab = index } label: {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(tab == index ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(tab == index ? Color.primary.opacity(0.14) : .clear,
+                            in: Capsule())
+                .accessibilityLabel(title)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 歌单迁移页: the original importer, reached from 宝藏库.
+struct MigrationPage: View {
+    @ObservedObject var model: ImportModel
     @State private var picking: MatchRow?
     @State private var scanning = false
     @State private var selectedPlatform = "网易云"
@@ -310,15 +430,7 @@ struct ContentView: View {
     ]
 
     var body: some View {
-        TabView {
-            importTab
-                .tabItem { Label("导入", systemImage: "square.and.arrow.down.fill") }
-            recordsTab
-                .tabItem { Label("记录", systemImage: "clock.arrow.circlepath") }
-            settingsTab
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
-        }
-        .tint(.pink)
+        importTab
     }
 
     private var header: some View {
@@ -353,7 +465,6 @@ struct ContentView: View {
     }
 
     private var importTab: some View {
-        NavigationStack {
             List {
                 Section { header }
                     .listRowBackground(Color.clear)
@@ -531,7 +642,7 @@ struct ContentView: View {
                     Button("完成") { inputFocused = false }
                 }
             }
-            .navigationTitle("HAo 歌单导入")
+            .navigationTitle("歌单迁移")
             .task { await model.appleMusic.refreshStatus() }
             .sheet(item: $picking) { row in ManualPickView(model: model, row: row) }
             .sheet(isPresented: $scanning) {
@@ -541,10 +652,10 @@ struct ContentView: View {
                     Task { await model.run() }
                 }
             }
-        }
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
     }
 
-    private func statCard(_ title: String, _ value: Int, _ color: Color) -> some View {
+    func statCard(_ title: String, _ value: Int, _ color: Color) -> some View {
         VStack(spacing: 2) {
             Text("\(value)").font(.headline.bold()).foregroundStyle(color)
             Text(title).font(.caption2).foregroundStyle(.secondary)
@@ -552,65 +663,6 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
         .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var recordsTab: some View {
-        NavigationStack {
-            List {
-                if model.records.isEmpty {
-                    ContentUnavailableView("还没有导入记录", systemImage: "clock.arrow.circlepath",
-                                           description: Text("导入一次后保存在这里，没成功的歌可以重试。"))
-                }
-                ForEach(model.records) { record in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(record.playlistName).font(.headline)
-                        Text("\(record.platformName) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            statCard("成功", record.added, .green)
-                            statCard("失败", record.failed, .red)
-                            statCard("未匹配", record.unmatched, .orange)
-                            statCard("共", record.total, .gray)
-                        }
-                        if !record.retrySongs.isEmpty {
-                            Button("重试未成功的 \(record.retrySongs.count) 首") { model.retry(record) }
-                                .disabled(model.busy)
-                        }
-                    }
-                    .swipeActions {
-                        Button("删除", role: .destructive) { model.deleteRecord(record) }
-                    }
-                }
-            }
-            .navigationTitle("导入记录")
-        }
-    }
-
-    private var settingsTab: some View {
-        NavigationStack {
-            List {
-                Section("Apple Music") {
-                    Text(model.appleMusic.statusText).font(.subheadline)
-                    if !model.appleMusic.authorized {
-                        Button("授权 Apple Music") {
-                            Task { await model.appleMusic.requestAuthorization() }
-                        }
-                    }
-                }
-                Section("匹配") {
-                    Stepper("最低匹配分：\(model.minScore)", value: $model.minScore, in: 0...100, step: 5)
-                        .onChange(of: model.minScore) { model.applyMinScore() }
-                    Text("90 分以上基本是同一版；70-89 多半对但专辑或时长有出入；60-69 证据偏弱。手动选的不受最低分影响。账号区曲库优先匹配和加入。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("关于") {
-                    LabeledContent("版本", value: "0.1.0 build 5")
-                    Text("全部功能免费，无会员、无内购、无付费墙。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("设置")
-        }
     }
 
     private func setSkipped(_ row: MatchRow, _ skipped: Bool) {
@@ -667,6 +719,51 @@ struct ContentView: View {
         }
         .frame(width: 48, height: 48)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+func statCard(_ title: String, _ value: Int, _ color: Color) -> some View {
+    VStack(spacing: 2) {
+        Text("\(value)").font(.headline.bold()).foregroundStyle(color)
+        Text(title).font(.caption2).foregroundStyle(.secondary)
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, 8)
+    .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+}
+
+struct RecordsPage: View {
+    @ObservedObject var model: ImportModel
+
+    var body: some View {
+            List {
+                if model.records.isEmpty {
+                    ContentUnavailableView("还没有导入记录", systemImage: "clock.arrow.circlepath",
+                                           description: Text("导入一次后保存在这里，没成功的歌可以重试。"))
+                }
+                ForEach(model.records) { record in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(record.playlistName).font(.headline)
+                        Text("\(record.platformName) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            statCard("成功", record.added, .green)
+                            statCard("失败", record.failed, .red)
+                            statCard("未匹配", record.unmatched, .orange)
+                            statCard("共", record.total, .gray)
+                        }
+                        if !record.retrySongs.isEmpty {
+                            Button("重试未成功的 \(record.retrySongs.count) 首") { model.retry(record) }
+                                .disabled(model.busy)
+                        }
+                    }
+                    .swipeActions {
+                        Button("删除", role: .destructive) { model.deleteRecord(record) }
+                    }
+                }
+            }
+            .navigationTitle("导入记录")
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 130) }
     }
 }
 
