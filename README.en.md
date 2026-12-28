@@ -4,12 +4,24 @@ Import playlists from other music platforms into Apple Music. Standalone iOS app
 
 [简体中文](README.md)
 
+## Interface
+
+Four bottom tabs plus a mini player bar:
+
+- **Library**: playlists / albums / artists segmented switch over your Apple Music library, tap to play.
+- **Treasure**: recommended, search, playlist migration, merge playlists, cover wall and import records cards.
+- **Memories**: library stats (songs / albums / artists / playlists), recently played and favorites.
+- **Settings**: name and motto, music services (Apple Music connection, Last.fm username, playback mode), preferences (appearance, settings icon style, mini-player next button, minimum match score, language, cache), background theme (effect toggle, gradient, intensity, range, six theme colors), home-screen widget, tutorial, about and share.
+
+Tap the mini bar for the player: big cover, scrubbing, previous / pause / next, tap the cover for word-by-word lyrics (from LRCLIB, tap a line to seek).
+
 ## How to use
 
 1. Authorize Apple Music (creating playlists needs a subscription).
-2. Pick a platform on the home tab, paste a playlist link or share text, tap "Read and match"; or tap "Scan" to scan a playlist QR code.
-3. Preview matched / unmatched songs, each match with a match score; tap an unmatched row to pick manually, or skip it. The minimum match score is adjustable in Settings; matches below it are not auto-accepted.
-4. Tap "Create playlist in Apple Music"; the result reports added / failed counts and is saved to the Records tab, where unsuccessful songs can be retried without re-pasting the link.
+2. Treasure → Playlist migration: paste a playlist link or share text, tap "Read and match", or scan a playlist QR code.
+3. Preview matched / unmatched songs, each match with a match score; tap an unmatched row to pick manually, or skip it. The minimum match score is adjustable in Settings → Preferences.
+4. Tap "Create playlist in Apple Music"; the result reports added / failed counts and is saved under Treasure → Import records, where unsuccessful songs can be retried without re-pasting the link.
+5. Merge playlists: Treasure → Merge, pick two or more library playlists and combine them into one (de-duplicated). Cover wall: tap a cover to save / share it.
 
 ## Sources
 
@@ -29,6 +41,9 @@ Public catalog search puts your account region first (US accounts search US, the
 - A self-signed install may lack the MusicKit entitlement; catalog search then fails (MusicTokenRequestError) and the app falls back to public catalog search plus media-library adding, reporting real errors if that still fails.
 - Songs missing from the Apple Music catalog cannot be matched; skip them or pick manually.
 - The source playlist must be publicly readable.
+- Home-screen widget: a self-signed install strips the App Group entitlement a widget needs to read playback state, so this build shows a preview and says so instead of shipping a fake widget.
+- Last.fm stores only your username and can open your profile; scrobbling needs your authorization on Last.fm, and no password is stored.
+- Lyrics come from the public LRCLIB API; missing lyrics are stated plainly, and word highlighting is estimated from line timing.
 
 ## Development
 
