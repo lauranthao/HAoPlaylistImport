@@ -7,13 +7,13 @@ Import playlists from other music platforms into Apple Music. Standalone iOS app
 ## How to use
 
 1. Authorize Apple Music (creating playlists needs a subscription).
-2. Paste a playlist link or share text, tap "Read and match".
-3. Preview matched / unmatched songs; tap an unmatched row to pick manually, or skip it.
-4. Tap "Create playlist in Apple Music"; the result reports added / failed counts.
+2. Pick a platform on the home tab, paste a playlist link or share text, tap "Read and match"; or tap "Scan" to scan a playlist QR code.
+3. Preview matched / unmatched songs, each match with a match score; tap an unmatched row to pick manually, or skip it. The minimum match score is adjustable in Settings; matches below it are not auto-accepted.
+4. Tap "Create playlist in Apple Music"; the result reports added / failed counts and is saved to the Records tab, where unsuccessful songs can be retried without re-pasting the link.
 
 ## Sources
 
-- Playlist links or share text from NetEase Cloud Music, QQ Music, KuGou, KuWo, Bodian and Qishui (short links are followed automatically).
+- Playlist links or share text from Spotify, NetEase Cloud Music, QQ Music, KuGou, KuWo, Bodian and Qishui (short links are followed automatically; Spotify playlists must be public).
 - Plain text: one "Title - Artist" per line, optional trailing length such as `3:45`.
 - Migu: its public endpoints need a login session, so playlists cannot be read yet; the app says so plainly.
 
@@ -33,5 +33,7 @@ Public catalog search walks CN → TW → HK → US → JP → SG one region at 
 ## Development
 
 Generate the project with XcodeGen: `xcodegen generate`, then open `HAoPlaylistImport.xcodeproj`. Bundle ID `com.haostudio.playlistimport`.
+
+All features are free: no membership, no in-app purchases, no paywall.
 
 Publisher: HAo Studio
