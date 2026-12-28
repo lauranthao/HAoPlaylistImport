@@ -6,6 +6,7 @@ struct MatchRow: Identifiable {
     var matched: CatalogSong?
     var tier = 0
     var searchFailed = false
+    var unmatchedReason = ""
     var skipped = false
     var manual = false
 }
@@ -31,6 +32,16 @@ final class ImportModel: ObservableObject {
 
     func cancelMatching() { cancelRequested = true }
     var skippedRows: [MatchRow] { rows.filter { $0.skipped } }
+
+    /// Unmatched breakdown by reason, biggest first.
+    var reasonCounts: [(reason: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for row in unmatchedRows where !row.searchFailed && !row.unmatchedReason.isEmpty {
+            counts[row.unmatchedReason, default: 0] += 1
+        }
+        return counts.map { (reason: $0.key, count: $0.value) }
+            .sorted { $0.count > $1.count }
+    }
 
     func run() async {
         error = ""
@@ -93,8 +104,10 @@ final class ImportModel: ObservableObject {
                     rows[index].matched = song
                     rows[index].tier = tier
                     rows[index].searchFailed = false
-                case .unmatched:
+                    rows[index].unmatchedReason = ""
+                case .unmatched(let reason):
                     rows[index].searchFailed = false
+                    rows[index].unmatchedReason = reason
                 case .failed(let message):
                     rows[index].searchFailed = true
                     failures += 1
@@ -128,15 +141,18 @@ final class ImportModel: ObservableObject {
         result = ""
         busy = true
         defer { busy = false }
-        let ids = matchedRows.compactMap { $0.matched?.id }
-        guard !ids.isEmpty else {
+        let items: [(source: SourceSong, matched: CatalogSong)] =
+            matchedRows.compactMap { row in
+                row.matched.map { (source: row.source, matched: $0) }
+            }
+        guard !items.isEmpty else {
             error = "没有已匹配的歌曲"
             return
         }
         do {
             let outcome = try await appleMusic.createPlaylist(
                 name: playlistName.isEmpty ? "导入歌单" : playlistName,
-                songIDs: ids
+                items: items
             ) { done, total in
                 Task { @MainActor in self.stage = "加入 Apple Music \(done)/\(total)" }
             }
@@ -217,6 +233,11 @@ struct ContentView: View {
                         if !model.skippedRows.isEmpty {
                             LabeledContent("已跳过", value: "\(model.skippedRows.count) 首")
                         }
+                        ForEach(model.reasonCounts, id: \.reason) { entry in
+                            LabeledContent(entry.reason, value: "\(entry.count) 首")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Button("在 Apple Music 建同名歌单（\(model.matchedRows.count) 首）") {
                             Task { await model.create() }
                         }
@@ -284,13 +305,17 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let matched = row.matched {
-                Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "")")
+                Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(matched.storefronts.isEmpty ? "" : "（\(matched.storefronts.joined(separator: "/"))区）")\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "")")
                     .font(.caption)
                     .foregroundStyle(.green)
             } else if row.searchFailed {
                 Text("搜索失败，不是曲库没有")
                     .font(.caption)
                     .foregroundStyle(.red)
+            } else if !row.unmatchedReason.isEmpty {
+                Text(row.unmatchedReason)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
     }
@@ -330,7 +355,7 @@ struct ManualPickView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(candidate.title).foregroundStyle(.primary)
-                                Text("\(candidate.artist) · \(candidate.album)")
+                                Text("\(candidate.artist) · \(candidate.album)\(candidate.storefronts.isEmpty ? "" : "（\(candidate.storefronts.joined(separator: "/"))区）")")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -375,6 +400,7 @@ struct ManualPickView: View {
             model.rows[index].matched = candidate
             model.rows[index].tier = 0
             model.rows[index].searchFailed = false
+            model.rows[index].unmatchedReason = ""
             model.rows[index].manual = true
             model.rows[index].skipped = false
         }
