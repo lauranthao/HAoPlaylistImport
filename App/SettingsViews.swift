@@ -102,7 +102,7 @@ struct SettingsTab: View {
                 }
                 Section {
                     VStack(spacing: 2) {
-                        Text("版本 0.1.0 build 7").font(.caption)
+                        Text("版本 0.1.0 build 8").font(.caption)
                         Text("全部功能免费，无会员、无内购、无付费墙。")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("发行人：HAo Studio")
@@ -675,7 +675,7 @@ struct AboutPage: View {
                 .listRowBackground(Color.clear)
             }
             Section {
-                LabeledContent("版本", value: "0.1.0 build 7")
+                LabeledContent("版本", value: "0.1.0 build 8")
                 LabeledContent("发行人", value: "HAo Studio")
                 Text("全部功能免费，无会员、无内购、无付费墙。")
                     .font(.caption).foregroundStyle(.secondary)

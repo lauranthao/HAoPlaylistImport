@@ -60,6 +60,26 @@ final class LibraryStore: ObservableObject {
     @Published var note = ""
 
     private var artworkCache: [String: UIImage] = [:]
+    private var itemsByPersistentID: [UInt64: MPMediaItem] = [:]
+
+    /// Cached media items for library songs, in list order.
+    /// Playback must not build a contains-predicate over
+    /// persistent IDs: MediaPlayer rejects that predicate
+    /// shape at runtime and the tap crashes the app.
+    func mediaItems(for songs: [LibrarySong]) -> [MPMediaItem] {
+        if itemsByPersistentID.isEmpty {
+            let all = MPMediaQuery.songs().items ?? []
+            itemsByPersistentID = Dictionary(
+                all.map { ($0.persistentID, $0) },
+                uniquingKeysWith: { first, _ in first })
+        }
+        var seen = Set<UInt64>()
+        return songs.compactMap { song in
+            guard let id = UInt64(song.id), seen.insert(id).inserted
+            else { return nil }
+            return itemsByPersistentID[id]
+        }
+    }
 
     func artwork(for song: LibrarySong) -> UIImage? { artworkCache[song.id] }
 
@@ -73,6 +93,9 @@ final class LibraryStore: ObservableObject {
             return
         }
         let allItems = MPMediaQuery.songs().items ?? []
+        itemsByPersistentID = Dictionary(
+            allItems.map { ($0.persistentID, $0) },
+            uniquingKeysWith: { first, _ in first })
         var byID: [String: LibrarySong] = [:]
         for item in allItems {
             let song = Self.song(from: item)
@@ -260,6 +283,7 @@ final class PlayerEngine: ObservableObject {
     private let player = MPMusicPlayerController.applicationQueuePlayer
     private var timer: Timer?
     private var anchorPosition: TimeInterval = 0
+    private var isStarting = false
     private var anchorDate = Date()
 
     init() {
@@ -289,7 +313,10 @@ final class PlayerEngine: ObservableObject {
     private func syncItem() {
         guard let item = player.nowPlayingItem else { return }
         let id = String(item.persistentID)
-        if let found = queue.firstIndex(where: { $0.id == id || $0.storeID == item.playbackStoreID }) {
+        if let found = queue.firstIndex(where: {
+            $0.id == id || (!$0.storeID.isEmpty && $0.storeID != "0"
+                && $0.storeID == item.playbackStoreID)
+        }) {
             index = found
             current = queue[found]
         }
@@ -311,34 +338,35 @@ final class PlayerEngine: ObservableObject {
         queue = list.isEmpty ? [song] : list
         index = queue.firstIndex(of: song) ?? 0
         current = song
-        // Library songs queue as one media collection so
-        // next/previous follow the list; catalog-only songs
-        // queue by store id.
-        let ids = queue.map { UInt64($0.id) ?? 0 }
-        if ids.allSatisfy({ $0 != 0 }) {
-            let query = MPMediaQuery.songs()
-            query.addFilterPredicate(MPMediaPropertyPredicate(
-                value: ids, forProperty: MPMediaItemPropertyPersistentID,
-                comparisonType: .contains))
-            let items = (query.items ?? []).sorted {
-                (ids.firstIndex(of: $0.persistentID) ?? 0)
-                    < (ids.firstIndex(of: $1.persistentID) ?? 0)
-            }
-            if !items.isEmpty {
-                player.setQueue(with: MPMediaItemCollection(items: items))
-                if let item = items.first(where: { String($0.persistentID) == song.id }) {
-                    player.nowPlayingItem = item
-                }
-                start()
-                return
-            }
+        isStarting = true
+        position = 0
+        // Library songs queue from the cached media items so
+        // next/previous follow the list. Never query with a
+        // contains-predicate over persistent IDs: MediaPlayer
+        // throws on that predicate shape and tapping a song
+        // crashed the app. Catalog-only songs queue by store
+        // id, starting at the tapped song.
+        if let items = store?.mediaItems(for: queue),
+           let tapped = items.first(where: {
+               String($0.persistentID) == song.id
+           }) {
+            player.setQueue(with: MPMediaItemCollection(items: items))
+            player.nowPlayingItem = tapped
+            start()
+            return
         }
-        let storeIDs = queue.map { $0.storeID }.filter { !$0.isEmpty && $0 != "0" }
-        guard !storeIDs.isEmpty else {
+        var seenStoreIDs = Set<String>()
+        let storeIDs = queue.map { $0.storeID }.filter {
+            !$0.isEmpty && $0 != "0" && seenStoreIDs.insert($0).inserted
+        }
+        guard storeIDs.contains(song.storeID) else {
+            isStarting = false
             error = "这首歌没有可播放的曲库 id"
             return
         }
-        player.setQueue(with: MPMusicPlayerStoreQueueDescriptor(storeIDs: storeIDs))
+        let descriptor = MPMusicPlayerStoreQueueDescriptor(storeIDs: storeIDs)
+        descriptor.startItemID = song.storeID
+        player.setQueue(with: descriptor)
         start()
     }
 
@@ -346,6 +374,7 @@ final class PlayerEngine: ObservableObject {
         player.prepareToPlay { [weak self] prepareError in
             Task { @MainActor in
                 guard let self else { return }
+                self.isStarting = false
                 if let prepareError {
                     self.error = "播放失败：\(prepareError.localizedDescription)"
                     return
@@ -385,7 +414,7 @@ final class PlayerEngine: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.isPlaying {
+                if self.isPlaying, !self.isStarting {
                     // System readback can freeze at 0; advance
                     // from the anchor and re-anchor when the
                     // readback is believable.
