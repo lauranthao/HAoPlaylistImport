@@ -58,6 +58,7 @@ private final class QRScannerController: UIViewController,
     var onCode: ((String) -> Void)?
     var onDenied: (() -> Void)?
     private let session = AVCaptureSession()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
     private var delivered = false
 
     override func viewDidLoad() {
@@ -96,11 +97,16 @@ private final class QRScannerController: UIViewController,
         let preview = AVCaptureVideoPreviewLayer(session: session)
         preview.videoGravity = .resizeAspectFill
         preview.frame = view.bounds
-        preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        previewLayer = preview
         view.layer.addSublayer(preview)
         DispatchQueue.global(qos: .userInitiated).async { [session] in
             session.startRunning()
         }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
     }
 
     func metadataOutput(_ output: AVCaptureMetadataOutput,
