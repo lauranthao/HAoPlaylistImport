@@ -538,62 +538,213 @@ final class AppleMusicService: ObservableObject {
         return .unmatched(reason: Matcher.diagnose(source: source, candidates: candidates))
     }
 
-    private func fetchSong(id: String) async -> MusicKit.Song? {
-        if let song = songsByID[id] { return song }
+    /// Fetch one catalog song in the user's own storefront,
+    /// keeping the real error. Build 2 swallowed every
+    /// failure here and in add(), so 23 matched songs all
+    /// failed to join the playlist with no reason shown:
+    /// playlist creation itself succeeded, proving
+    /// authorization and subscription were fine, while the
+    /// per-song route (cross-region id lookup, then add)
+    /// broke silently.
+    private func fetchSong(id: String) async -> (song: MusicKit.Song?, error: String?) {
+        if let song = songsByID[id] { return (song, nil) }
         let request = MusicCatalogResourceRequest<MusicKit.Song>(
             matching: \.id, equalTo: MusicItemID(id))
-        let song = (try? await request.response())?.items.first
-        if let song { songsByID[id] = song }
-        return song
+        do {
+            let song = try await request.response().items.first
+            if let song { songsByID[id] = song }
+            return (song, song == nil ? "id \(id) 在自己账号区曲库不存在" : nil)
+        } catch {
+            return (nil, "按 id 取歌失败：\(Self.describe(error))")
+        }
     }
 
-    /// Create the playlist, then add songs one by one
-    /// (MusicKit has no batch add), counting real successes
-    /// and failures instead of reporting the whole batch.
-    /// A matched id from another region may not resolve in
-    /// the user's storefront: try alternate regional ids,
-    /// then re-search the user's own catalog and re-verify
-    /// with the same matcher before giving up on the song.
-    func createPlaylist(name: String,
-                        items: [(source: SourceSong, matched: CatalogSong)],
-                        progress: @escaping (Int, Int) -> Void) async throws -> (added: Int, failed: Int) {
-        let playlist = try await MusicLibrary.shared.createPlaylist(name: name)
-        var added = 0, failed = 0
-        for (index, item) in items.enumerated() {
-            var done = false
-            for id in [item.matched.id] + item.matched.alternateIDs where !done {
-                guard let song = await fetchSong(id: id) else { continue }
+    /// Human category plus the raw error, always. A bare
+    /// count of failures tells the user nothing.
+    static func categorize(_ error: Error, stage: String) -> String {
+        var kind = stage
+        if let libraryError = error as? MusicLibrary.Error {
+            switch libraryError {
+            case .permissionDenied: kind = "\(stage)：没权限（permissionDenied）"
+            case .unableToAddItem: kind = "\(stage)：加不进资料库（unableToAddItem）"
+            case .itemAlreadyAdded: kind = "\(stage)：已在资料库（itemAlreadyAdded）"
+            case .playlistNotInLibrary: kind = "\(stage)：歌单还没进资料库（playlistNotInLibrary）"
+            case .addToPlaylistFailed: kind = "\(stage)：加入歌单被拒（addToPlaylistFailed）"
+            case .createPlaylistFailed: kind = "\(stage)：建歌单被拒（createPlaylistFailed）"
+            case .editPlaylistFailed: kind = "\(stage)：编辑歌单被拒（editPlaylistFailed）"
+            case .unknown: kind = "\(stage)：未知错误（unknown）"
+            @unknown default: kind = "\(stage)：资料库错误"
+            }
+        }
+        return "\(kind) — \(describe(error))"
+    }
+
+    /// Resolve a matched song to a MusicKit song in the
+    /// user's own storefront: cached search hit, then each
+    /// regional id, then an own-storefront re-search that
+    /// must re-verify with the same matcher.
+    private func resolveSong(source: SourceSong,
+                             matched: CatalogSong) async -> (song: MusicKit.Song?, error: String?) {
+        var errors: [String] = []
+        for id in [matched.id] + matched.alternateIDs {
+            let fetched = await fetchSong(id: id)
+            if let song = fetched.song { return (song, nil) }
+            if let error = fetched.error { errors.append(error) }
+        }
+        var pool: [CatalogSong] = []
+        for term in Self.queryTerms(source).prefix(3) {
+            do {
+                Self.merge(try await searchMusicKit(term), into: &pool)
+            } catch {
+                errors.append("自己账号区搜索失败：\(Self.describe(error))")
+                break
+            }
+            if Matcher.best(source: source, candidates: pool) != nil { break }
+        }
+        if let hit = Matcher.best(source: source, candidates: pool) {
+            let fetched = await fetchSong(id: hit.song.id)
+            if let song = fetched.song { return (song, nil) }
+            if let error = fetched.error { errors.append(error) }
+        } else if !pool.isEmpty {
+            errors.append("自己账号区曲库搜到同名歌但核对不上同一版")
+        }
+        return (nil, errors.first ?? "自己账号区曲库找不到这首")
+    }
+
+    /// Add one song, with the library-first fallback:
+    /// catalog songs sometimes refuse a direct playlist add
+    /// until they sit in the user's library. Already-added
+    /// is success, not failure.
+    private func addSong(_ song: MusicKit.Song,
+                         to playlist: MusicKit.Playlist) async -> String? {
+        do {
+            _ = try await MusicLibrary.shared.add(song, to: playlist)
+            return nil
+        } catch {
+            let firstError = Self.categorize(error, stage: "加入歌单")
+            do {
+                try await MusicLibrary.shared.add(song)
+            } catch let libraryError as MusicLibrary.Error
+                where libraryError == .itemAlreadyAdded {
+                // Already in the library: fall through to retry.
+            } catch {
+                return "\(firstError)；先加资料库也失败：\(Self.categorize(error, stage: "加资料库"))"
+            }
+            do {
+                _ = try await MusicLibrary.shared.add(song, to: playlist)
+                return nil
+            } catch {
+                // One delayed retry covers a just-created
+                // playlist not yet visible to the library.
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 do {
                     _ = try await MusicLibrary.shared.add(song, to: playlist)
-                    done = true
+                    return nil
                 } catch {
-                    continue
+                    return Self.categorize(error, stage: "加入歌单（先加资料库后重试仍失败）")
                 }
             }
-            if !done {
-                // Own-storefront rescue: search MusicKit with
-                // the same variants and only add a candidate
-                // the matcher verifies as the same recording.
-                var pool: [CatalogSong] = []
-                for term in Self.queryTerms(item.source).prefix(3) {
-                    if let found = try? await searchMusicKit(term) {
-                        Self.merge(found, into: &pool)
-                    }
-                    if Matcher.best(source: item.source, candidates: pool) != nil { break }
-                }
-                if let hit = Matcher.best(source: item.source, candidates: pool),
-                   let song = await fetchSong(id: hit.song.id) {
-                    do {
-                        _ = try await MusicLibrary.shared.add(song, to: playlist)
-                        done = true
-                    } catch {
-                        done = false
-                    }
-                }
+        }
+    }
+
+    struct CreateOutcome {
+        var added = 0
+        var failed = 0
+        /// (reason, count, first song title) biggest first.
+        var failures: [(reason: String, count: Int, example: String)] = []
+        /// Item index -> failure reason, for marking rows.
+        var failedItems: [Int: String] = [:]
+    }
+
+    /// Most stable route, in order:
+    /// 1. Resolve every matched song in the user's own
+    ///    storefront first, so a cross-region id problem is
+    ///    known before any playlist exists.
+    /// 2. Create the playlist WITH the first batch of songs
+    ///    in one call (the route that avoids per-song add
+    ///    entirely); if that call is rejected, fall back to
+    ///    an empty playlist plus per-song adds so one bad
+    ///    song cannot sink the batch.
+    /// 3. Remaining songs go in one by one with the
+    ///    library-first fallback. If the first five adds
+    ///    all fail the same way and nothing has landed,
+    ///    stop instead of grinding through the whole list.
+    /// Every failure keeps its real error text, categorized.
+    func createPlaylist(name: String,
+                        items: [(source: SourceSong, matched: CatalogSong)],
+                        progress: @escaping (Int, Int) -> Void) async throws -> CreateOutcome {
+        var outcome = CreateOutcome()
+        var failureCounts: [String: (count: Int, example: String)] = [:]
+        func recordFailure(index: Int, reason: String) {
+            outcome.failed += 1
+            outcome.failedItems[index] = reason
+            var entry = failureCounts[reason] ?? (0, items[index].source.title)
+            entry.count += 1
+            failureCounts[reason] = entry
+        }
+
+        var resolved: [(index: Int, song: MusicKit.Song)] = []
+        for (index, item) in items.enumerated() {
+            let result = await resolveSong(source: item.source, matched: item.matched)
+            if let song = result.song {
+                resolved.append((index, song))
+            } else {
+                recordFailure(index: index,
+                              reason: result.error ?? "自己账号区曲库找不到这首")
             }
-            if done { added += 1 } else { failed += 1 }
             progress(index + 1, items.count)
         }
-        return (added, failed)
+        guard !resolved.isEmpty else {
+            let summary = failureCounts
+                .map { "\($0.key)（\($0.value.count) 首）" }
+                .joined(separator: "；")
+            throw ImportError.message(
+                "一首歌都没能在自己账号区曲库取到，没建歌单。\(summary)")
+        }
+
+        let batchSize = 50
+        let firstBatch = Array(resolved.prefix(batchSize))
+        var playlist: MusicKit.Playlist
+        var pending: [(index: Int, song: MusicKit.Song)]
+        do {
+            playlist = try await MusicLibrary.shared.createPlaylist(
+                name: name, items: firstBatch.map { $0.song })
+            outcome.added += firstBatch.count
+            pending = Array(resolved.dropFirst(batchSize))
+        } catch {
+            // Batch creation rejected (one bad item can sink
+            // it): empty playlist, then per-song adds isolate
+            // the bad songs and report each real error.
+            playlist = try await MusicLibrary.shared.createPlaylist(name: name)
+            pending = resolved
+        }
+
+        var consecutiveSameFailure = 0
+        var lastReason = ""
+        for (position, entry) in pending.enumerated() {
+            if let reason = await addSong(entry.song, to: playlist) {
+                recordFailure(index: entry.index, reason: reason)
+                consecutiveSameFailure = reason == lastReason
+                    ? consecutiveSameFailure + 1 : 1
+                lastReason = reason
+                if outcome.added == 0, consecutiveSameFailure >= 5 {
+                    for rest in pending.dropFirst(position + 1) {
+                        recordFailure(index: rest.index,
+                                      reason: "同类失败已停：\(reason)")
+                    }
+                    break
+                }
+            } else {
+                outcome.added += 1
+                consecutiveSameFailure = 0
+                lastReason = ""
+            }
+            progress(min(items.count, outcome.added + outcome.failed), items.count)
+        }
+
+        outcome.failures = failureCounts
+            .map { (reason: $0.key, count: $0.value.count, example: $0.value.example) }
+            .sorted { $0.count > $1.count }
+        return outcome
     }
 }

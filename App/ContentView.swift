@@ -9,6 +9,7 @@ struct MatchRow: Identifiable {
     var unmatchedReason = ""
     var skipped = false
     var manual = false
+    var addFailedReason = ""
 }
 
 @MainActor
@@ -141,8 +142,9 @@ final class ImportModel: ObservableObject {
         result = ""
         busy = true
         defer { busy = false }
+        let matched = matchedRows
         let items: [(source: SourceSong, matched: CatalogSong)] =
-            matchedRows.compactMap { row in
+            matched.compactMap { row in
                 row.matched.map { (source: row.source, matched: $0) }
             }
         guard !items.isEmpty else {
@@ -157,11 +159,22 @@ final class ImportModel: ObservableObject {
                 Task { @MainActor in self.stage = "加入 Apple Music \(done)/\(total)" }
             }
             stage = ""
-            result = "歌单「\(playlistName)」已建好：成功 \(outcome.added) 首"
+            // Mark each failed row with its real reason.
+            for (itemIndex, reason) in outcome.failedItems
+            where matched.indices.contains(itemIndex) {
+                if let rowIndex = rows.firstIndex(where: { $0.id == matched[itemIndex].id }) {
+                    rows[rowIndex].addFailedReason = reason
+                }
+            }
+            var text = "歌单「\(playlistName)」已建好：成功 \(outcome.added) 首"
                 + (outcome.failed > 0 ? "，失败 \(outcome.failed) 首" : "")
                 + (unmatchedRows.isEmpty ? "" : "，未匹配 \(unmatchedRows.count) 首没加")
+            for failure in outcome.failures {
+                text += "\n失败 \(failure.count) 首（如《\(failure.example)》）：\(failure.reason)"
+            }
+            result = text
         } catch {
-            self.error = "建歌单失败：\(error.localizedDescription)。没订阅或自签缺 MusicKit entitlement 都会这样"
+            self.error = "建歌单失败：\(AppleMusicService.describe(error))"
             stage = ""
         }
     }
@@ -308,6 +321,11 @@ struct ContentView: View {
                 Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(matched.storefronts.isEmpty ? "" : "（\(matched.storefronts.joined(separator: "/"))区）")\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "")")
                     .font(.caption)
                     .foregroundStyle(.green)
+            }
+            if !row.addFailedReason.isEmpty {
+                Text("加入失败：\(row.addFailedReason)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             } else if row.searchFailed {
                 Text("搜索失败，不是曲库没有")
                     .font(.caption)
