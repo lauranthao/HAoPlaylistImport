@@ -52,7 +52,7 @@ struct SongRow: View {
                 SongCover(song: song, store: store)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title).font(.subheadline.bold())
-                        .foregroundStyle(player.current == song ? .pink : .primary)
+                        .foregroundStyle(player.current == song ? AnyShapeStyle(.pink) : AnyShapeStyle(.primary))
                         .lineLimit(1)
                     Text("\(song.artist)\(song.album.isEmpty ? "" : " · \(song.album)")")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -509,7 +509,7 @@ struct MergePage: View {
                         HStack {
                             Image(systemName: selected.contains(playlist.id)
                                   ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selected.contains(playlist.id) ? .pink : .secondary)
+                                .foregroundStyle(selected.contains(playlist.id) ? AnyShapeStyle(.pink) : AnyShapeStyle(.secondary))
                             VStack(alignment: .leading) {
                                 Text(playlist.name).foregroundStyle(.primary)
                                 Text("\(playlist.songs.count) 首")
@@ -841,8 +841,9 @@ struct PlayerPage: View {
         let isPast = currentLineIndex >= 0 && line.id < currentLineIndex
         return Text(attributed(line, isCurrent: isCurrent))
             .font(.system(size: isCurrent ? 30 : 24, weight: .bold))
-            .foregroundStyle(isCurrent ? .primary
-                             : isPast ? .secondary.opacity(0.6) : .secondary)
+            .foregroundStyle(isCurrent ? AnyShapeStyle(.primary)
+                             : isPast ? AnyShapeStyle(Color.secondary.opacity(0.6))
+                             : AnyShapeStyle(.secondary))
             .animation(.easeInOut(duration: 0.25), value: isCurrent)
     }
 

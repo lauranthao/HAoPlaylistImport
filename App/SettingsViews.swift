@@ -118,7 +118,7 @@ struct SettingsTab: View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
                 .font(.caption.bold())
-                .foregroundStyle(iconStyle == "单色" ? .primary : .white)
+                .foregroundStyle(iconStyle == "单色" ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
                 .frame(width: 30, height: 30)
                 .background(iconStyle == "单色"
                             ? Color.secondary.opacity(0.25)
