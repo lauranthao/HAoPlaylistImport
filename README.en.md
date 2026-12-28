@@ -9,11 +9,11 @@ Import playlists from other music platforms into Apple Music. Standalone iOS app
 Four bottom tabs plus a mini player bar:
 
 - **Library**: playlists / albums / artists segmented switch over your Apple Music library, tap to play.
-- **Treasure**: recommended, search, playlist migration, merge playlists, cover wall and import records cards.
-- **Memories**: library stats (songs / albums / artists / playlists), recently played and favorites.
-- **Settings**: name and motto, music services (Apple Music connection, Last.fm username, playback mode), preferences (appearance, settings icon style, mini-player next button, minimum match score, language, cache), background theme (effect toggle, gradient, intensity, range, six theme colors), home-screen widget, tutorial, about and share.
+- **Treasure**: recommended charts (most-played songs/albums per storefront: US/TW/HK/CN/JP/SG), search (songs/albums/artists, albums and artists open their tracks), playlist migration, merge playlists (select all, filter, de-dupe preview), cover wall (one cover per album, searchable, save high-res to Photos / share) and import records.
+- **Memories**: library stats, listening stats (total plays, library duration, top artist/genre, music-age decade share), recently played / most played, favorites, shareable summary.
+- **Settings**: name and motto, music services (Apple Music connection, real Last.fm scrobbling, playback in-app or jump to Apple Music), preferences (appearance, four app icons, settings icon style, mini-player next button, minimum match score, language, cache), background theme (effect toggle, gradient or your own photo, intensity, range, six theme colors), home-screen widget, tutorial, about and share.
 
-Tap the mini bar for the player: big cover, scrubbing, previous / pause / next, tap the cover for word-by-word lyrics (from LRCLIB, tap a line to seek).
+Tap the mini bar for the player: big cover, scrubbing, previous / pause / next, star, repeat (off/all/one), shuffle, tap the cover for word-by-word lyrics (from LRCLIB, tap a line to seek). The home-screen widget (small/medium/lock screen) shows now playing, library counts and recent songs; tapping it opens the app, and play/pause/track changes sync to it.
 
 ## How to use
 
@@ -38,11 +38,11 @@ Public catalog search puts your account region first (US accounts search US, the
 ## Limits
 
 - Creating playlists needs an Apple Music subscription.
-- A self-signed install may lack the MusicKit entitlement; catalog search then fails (MusicTokenRequestError) and the app falls back to public catalog search plus media-library adding, reporting real errors if that still fails.
+- On a self-signed install the catalog uses public search automatically (account region first, e.g. US first) and adding goes through the system media library; the UI speaks plainly and shows no error codes.
 - Songs missing from the Apple Music catalog cannot be matched; skip them or pick manually.
 - The source playlist must be publicly readable.
-- Home-screen widget: a self-signed install strips the App Group entitlement a widget needs to read playback state, so this build shows a preview and says so instead of shipping a fake widget.
-- Last.fm stores only your username and can open your profile; scrobbling needs your authorization on Last.fm, and no password is stored.
+- The widget is a real WidgetKit extension; a self-signed install may strip the shared-container entitlement, in which case it shows an empty state and Settings → Widget says whether the current signing can share data.
+- Last.fm: enter your own API key/secret (Keychain only), authorize once, and plays really scrobble (half the song or 4 minutes; failures queue and retry). No Last.fm password is stored. Playlist search is not offered by the public interface; the search page says so and points to the charts.
 - Lyrics come from the public LRCLIB API; missing lyrics are stated plainly, and word highlighting is estimated from line timing.
 
 ## Development
