@@ -1,5 +1,7 @@
 import Foundation
+import MediaPlayer
 import MusicKit
+import StoreKit
 
 struct CatalogSong: Identifiable, Equatable, Codable {
     var id: String
@@ -15,6 +17,9 @@ struct CatalogSong: Identifiable, Equatable, Codable {
     /// region may not resolve in the user's storefront, so
     /// playlist creation tries these too.
     var alternateIDs: [String] = []
+    /// Region -> id for this recording, so the account
+    /// region's own id can be picked for adding.
+    var idsByStorefront: [String: String] = [:]
     var streamable = true
 
     var recordingKey: String {
@@ -358,7 +363,9 @@ final class AppleMusicService: ObservableObject {
                 id: song.id.rawValue, title: song.title, artist: song.artistName,
                 album: song.albumTitle ?? "",
                 durationMS: song.duration.map { Int($0 * 1000) } ?? 0,
-                cover: song.artwork?.url(width: 200, height: 200))
+                cover: song.artwork?.url(width: 200, height: 200),
+                storefronts: [Self.preferredStorefront],
+                idsByStorefront: [Self.preferredStorefront: song.id.rawValue])
         }
     }
 
@@ -367,9 +374,20 @@ final class AppleMusicService: ObservableObject {
     /// in TW/HK (and vice versa); build 2 stopped at the
     /// first region that returned anything, so a CN result
     /// full of wrong versions hid the right TW one.
-    static let chineseStorefronts = ["CN", "TW", "HK"]
-    static let otherStorefronts = ["US", "JP", "SG"]
-    static var allStorefronts: [String] { chineseStorefronts + otherStorefronts }
+    /// Account storefront first: a US account can only add
+    /// US catalog ids, so US is searched and resolved
+    /// before any other region. Other regions only help
+    /// discover the recording; their ids are swapped for
+    /// the account region's id before adding.
+    static var preferredStorefront: String {
+        (SKPaymentQueue.default().storefront?.countryCode ?? "US").uppercased()
+    }
+    static var allStorefronts: [String] {
+        var ordered = [preferredStorefront]
+        for country in ["US", "TW", "HK", "CN", "JP", "SG"]
+        where !ordered.contains(country) { ordered.append(country) }
+        return ordered
+    }
 
     private static func fetchPublic(_ term: String, country: String) async throws -> [CatalogSong] {
         var components = URLComponents(string: "https://itunes.apple.com/search")!
@@ -394,6 +412,7 @@ final class AppleMusicService: ObservableObject {
                 durationMS: Net.int(item["trackTimeMillis"]),
                 cover: cover.isEmpty ? nil : URL(string: cover),
                 storefronts: [country],
+                idsByStorefront: [country: id],
                 streamable: (item["isStreamable"] as? Bool) ?? true)
         }
     }
@@ -404,6 +423,9 @@ final class AppleMusicService: ObservableObject {
     static func merge(_ batch: [CatalogSong], into pool: inout [CatalogSong]) {
         for song in batch {
             if let index = pool.firstIndex(where: { $0.id == song.id }) {
+                for (country, id) in song.idsByStorefront {
+                    pool[index].idsByStorefront[country] = id
+                }
                 for country in song.storefronts
                 where !pool[index].storefronts.contains(country) {
                     pool[index].storefronts.append(country)
@@ -411,6 +433,9 @@ final class AppleMusicService: ObservableObject {
             } else if let index = pool.firstIndex(where: {
                 $0.recordingKey == song.recordingKey
             }) {
+                for (country, id) in song.idsByStorefront {
+                    pool[index].idsByStorefront[country] = id
+                }
                 if !pool[index].alternateIDs.contains(song.id) {
                     pool[index].alternateIDs.append(song.id)
                 }
@@ -452,7 +477,7 @@ final class AppleMusicService: ObservableObject {
             do {
                 let songs = try await searchPublicCatalog(term, country: country)
                 useFallbackSearch = true
-                searchNote = "MusicKit 曲库搜索失败（\(Self.describe(musicKitError))），已切到公开曲库多区搜索（CN/TW/HK/US/JP/SG）匹配；建歌单仍走 MusicKit，可能失败"
+                searchNote = "MusicKit 曲库搜索失败（\(Self.describe(musicKitError))），已切到公开曲库搜索（\(Self.preferredStorefront) 区优先）匹配；加入歌单走系统媒体库路线"
                 return songs
             } catch {
                 throw ImportError.message(
@@ -519,14 +544,10 @@ final class AppleMusicService: ObservableObject {
         // verifies, so easy songs cost one request and only
         // hard ones pay for the rest.
         let phases: [(terms: [String], countries: [String])] = [
-            (Array(terms.prefix(1)), Self.chineseStorefronts),
-            (Array(terms.dropFirst()), Self.chineseStorefronts),
-            (Array(terms.prefix(3)), Self.otherStorefronts),
+            (Array(terms.prefix(1)), Self.allStorefronts),
+            (Array(terms.dropFirst()), Self.allStorefronts),
         ]
-        for (phaseIndex, phase) in phases.enumerated() {
-            // MusicKit only knows the user's storefront;
-            // phase 3 would just repeat phase 1/2 searches.
-            if phaseIndex == 2, !useFallbackSearch { break }
+        for phase in phases {
             for term in phase.terms {
                 for country in phase.countries {
                     do {
@@ -681,6 +702,118 @@ final class AppleMusicService: ObservableObject {
         var failedItems: [Int: String] = [:]
     }
 
+
+    /// Account-region catalog id for a matched song: known
+    /// regional id first, else a public search in the
+    /// account region re-verified by the same matcher.
+    /// A TW/HK id cannot be added to a US account playlist.
+    private func preferredID(source: SourceSong,
+                             matched: CatalogSong) async -> (id: String?, error: String?) {
+        let region = Self.preferredStorefront
+        if let id = matched.idsByStorefront[region] { return (id, nil) }
+        if matched.storefronts.contains(region) { return (matched.id, nil) }
+        var pool: [CatalogSong] = []
+        var lastError = ""
+        for term in Self.queryTerms(source).prefix(3) {
+            do {
+                Self.merge(try await Self.fetchPublic(term, country: region), into: &pool)
+            } catch {
+                lastError = Self.describe(error)
+            }
+            if let hit = Matcher.best(source: source, candidates: pool) {
+                return (hit.song.idsByStorefront[region] ?? hit.song.id, nil)
+            }
+        }
+        return (nil, pool.isEmpty
+            ? "\(region) 区曲库搜不到这首\(lastError.isEmpty ? "" : "（\(lastError)）")"
+            : "\(region) 区曲库有同名歌但核对不上同一版")
+    }
+
+    /// Create + add through the system media library by
+    /// store id. MusicKit catalog fetch needs a developer
+    /// token (MusicTokenRequestError 5 on a self-signed
+    /// install), which made every matched song fail to
+    /// resolve; MPMediaPlaylist addItem(withProductID:)
+    /// needs only media-library authorization plus the
+    /// subscription, the same route older importers use.
+    func createPlaylist(name: String,
+                        items: [(source: SourceSong, matched: CatalogSong)],
+                        progress: @escaping (Int, Int) -> Void) async throws -> CreateOutcome {
+        let auth = await withCheckedContinuation { continuation in
+            MPMediaLibrary.requestAuthorization { continuation.resume(returning: $0) }
+        }
+        guard auth == .authorized else {
+            throw ImportError.message("媒体库没授权（状态 \(auth.rawValue)），到系统设置里打开媒体与 Apple Music 权限")
+        }
+        var outcome = CreateOutcome()
+        var failureCounts: [String: (count: Int, example: String)] = [:]
+        func recordFailure(index: Int, reason: String) {
+            outcome.failed += 1
+            outcome.failedItems[index] = reason
+            var entry = failureCounts[reason] ?? (0, items[index].source.title)
+            entry.count += 1
+            failureCounts[reason] = entry
+        }
+        var resolved: [(index: Int, productID: String)] = []
+        for (index, item) in items.enumerated() {
+            let result = await preferredID(source: item.source, matched: item.matched)
+            if let id = result.id {
+                resolved.append((index, id))
+            } else {
+                recordFailure(index: index,
+                              reason: result.error ?? "\(Self.preferredStorefront) 区曲库找不到这首")
+            }
+            progress(index + 1, items.count)
+        }
+        guard !resolved.isEmpty else {
+            let summary = failureCounts
+                .map { "\($0.key)（\($0.value.count) 首）" }
+                .joined(separator: "；")
+            throw ImportError.message(
+                "一首歌都没能在 \(Self.preferredStorefront) 区曲库对上 id，没建歌单。\(summary)")
+        }
+        let metadata = MPMediaPlaylistCreationMetadata(name: name)
+        let playlist: MPMediaPlaylist
+        do {
+            playlist = try await withCheckedThrowingContinuation { continuation in
+                MPMediaLibrary.default().getPlaylist(
+                    with: UUID(), creationMetadata: metadata
+                ) { playlist, error in
+                    if let playlist {
+                        continuation.resume(returning: playlist)
+                    } else {
+                        continuation.resume(throwing: error
+                            ?? ImportError.message("建歌单失败，系统没给原因"))
+                    }
+                }
+            }
+        } catch {
+            // Media-library creation refused: MusicKit route
+            // as fallback, with its own real errors.
+            return try await createPlaylistMusicKit(
+                name: name, items: items, progress: progress)
+        }
+        for entry in resolved {
+            let failure: String? = await withCheckedContinuation { continuation in
+                playlist.addItem(withProductID: entry.productID) { error in
+                    continuation.resume(returning: error.map {
+                        "加入歌单失败（\(Self.preferredStorefront) 区 id \(entry.productID)）：\(Self.describe($0))"
+                    })
+                }
+            }
+            if let failure {
+                recordFailure(index: entry.index, reason: failure)
+            } else {
+                outcome.added += 1
+            }
+            progress(min(items.count, outcome.added + outcome.failed), items.count)
+        }
+        outcome.failures = failureCounts
+            .map { (reason: $0.key, count: $0.value.count, example: $0.value.example) }
+            .sorted { $0.count > $1.count }
+        return outcome
+    }
+
     /// Most stable route, in order:
     /// 1. Resolve every matched song in the user's own
     ///    storefront first, so a cross-region id problem is
@@ -695,7 +828,7 @@ final class AppleMusicService: ObservableObject {
     ///    all fail the same way and nothing has landed,
     ///    stop instead of grinding through the whole list.
     /// Every failure keeps its real error text, categorized.
-    func createPlaylist(name: String,
+    func createPlaylistMusicKit(name: String,
                         items: [(source: SourceSong, matched: CatalogSong)],
                         progress: @escaping (Int, Int) -> Void) async throws -> CreateOutcome {
         var outcome = CreateOutcome()

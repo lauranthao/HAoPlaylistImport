@@ -46,6 +46,8 @@ final class ImportModel: ObservableObject {
     @Published var platformName = ""
     @Published var rows: [MatchRow] = []
     @Published var result = ""
+    @Published var progressDone = 0
+    @Published var progressTotal = 0
     @Published var records: [ImportRecord] = []
     /// Matches scoring below this are not auto-accepted.
     @Published var minScore: Int = UserDefaults.standard.object(forKey: "minScore") as? Int ?? 60 {
@@ -205,6 +207,7 @@ final class ImportModel: ObservableObject {
                     failures += 1
                     if firstError.isEmpty { firstError = message }
                 }
+                progressDone = done; progressTotal = pending.count
                 stage = "匹配中 \(done)/\(pending.count)，已对上 \(matchedRows.count) 首"
                 if cancelRequested {
                     stopped = "已停止"
@@ -247,7 +250,7 @@ final class ImportModel: ObservableObject {
                 name: playlistName.isEmpty ? "导入歌单" : playlistName,
                 items: items
             ) { done, total in
-                Task { @MainActor in self.stage = "加入 Apple Music \(done)/\(total)" }
+                Task { @MainActor in self.progressDone = done; self.progressTotal = total; self.stage = "加入 Apple Music \(done)/\(total)" }
             }
             stage = ""
             // Mark each failed row with its real reason.
@@ -291,136 +294,193 @@ struct ContentView: View {
     @StateObject private var model = ImportModel()
     @State private var picking: MatchRow?
     @State private var scanning = false
-    @State private var selectedPlatform = "Spotify"
+    @State private var selectedPlatform = "网易云"
+    @FocusState private var inputFocused: Bool
+
+    private let platforms: [(name: String, symbol: String, color: Color)] = [
+        ("Spotify", "waveform.circle.fill", .green),
+        ("网易云", "cloud.fill", .red),
+        ("QQ音乐", "music.note.circle.fill", Color(red: 0.1, green: 0.75, blue: 0.35)),
+        ("酷狗", "headphones.circle.fill", .blue),
+        ("酷我", "play.circle.fill", .orange),
+        ("波点", "dot.radiowaves.left.and.right", .purple),
+        ("汽水", "bubbles.and.sparkles.fill", .teal),
+        ("文本", "text.alignleft", .gray),
+    ]
 
     var body: some View {
         TabView {
             importTab
-                .tabItem { Label("导入", systemImage: "square.and.arrow.down") }
+                .tabItem { Label("导入", systemImage: "square.and.arrow.down.fill") }
             recordsTab
                 .tabItem { Label("记录", systemImage: "clock.arrow.circlepath") }
             settingsTab
-                .tabItem { Label("设置", systemImage: "gearshape") }
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
+        .tint(.pink)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "music.note.list")
+                    .font(.title2.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(LinearGradient(colors: [.pink, .orange],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("歌单搬家").font(.title3.bold())
+                    Text("把收藏带到 Apple Music · 全免费").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            HStack(spacing: 4) {
+                ForEach(["选平台", "粘贴或扫码", "核对评分", "建歌单"], id: \.self) { step in
+                    Text(step).font(.caption2.bold())
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Color.pink.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.pink)
+                    if step != "建歌单" {
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private var importTab: some View {
         NavigationStack {
             List {
+                Section { header }
+                    .listRowBackground(Color.clear)
                 Section {
-                    HStack(spacing: 6) {
-                        ForEach(["选平台", "粘贴或扫码", "核对评分", "建歌单"], id: \.self) { step in
-                            Text(step)
-                                .font(.caption2)
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                            if step != "建歌单" {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
-                              spacing: 10) {
-                        ForEach(["Spotify", "网易云", "QQ音乐", "酷狗", "酷我", "波点", "汽水", "文本"],
-                                id: \.self) { name in
-                            Button {
-                                selectedPlatform = name
-                            } label: {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)], spacing: 10) {
+                        ForEach(platforms, id: \.name) { platform in
+                            Button { selectedPlatform = platform.name } label: {
                                 VStack(spacing: 6) {
-                                    Image(systemName: name == "文本" ? "text.alignleft" : "music.note")
-                                        .font(.title3)
-                                    Text(name).font(.caption)
+                                    Image(systemName: platform.symbol)
+                                        .font(.title2)
+                                        .foregroundStyle(platform.color)
+                                    Text(platform.name).font(.caption.bold())
+                                        .foregroundStyle(.primary)
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(
-                                    selectedPlatform == name
-                                        ? Color.accentColor.opacity(0.18)
-                                        : Color.secondary.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 14))
+                                .padding(.vertical, 14)
+                                .background(selectedPlatform == platform.name
+                                            ? platform.color.opacity(0.16)
+                                            : Color.secondary.opacity(0.07),
+                                            in: RoundedRectangle(cornerRadius: 16))
+                                .overlay(RoundedRectangle(cornerRadius: 16)
+                                    .stroke(selectedPlatform == platform.name ? platform.color : .clear,
+                                            lineWidth: 1.5))
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    Text("从\(selectedPlatform)复制歌单分享链接粘贴到下面，或扫分享二维码。全部功能免费，无会员、无内购。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("从\(selectedPlatform)复制歌单分享链接粘贴到下面，或扫分享二维码。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Apple Music") {
-                    Text(model.appleMusic.statusText)
-                        .font(.subheadline)
+                    HStack(spacing: 8) {
+                        Image(systemName: model.appleMusic.canCreate
+                              ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(model.appleMusic.canCreate ? .green : .orange)
+                        Text(model.appleMusic.statusText).font(.subheadline.bold())
+                    }
                     if !model.appleMusic.authorized {
                         Button("授权 Apple Music") {
                             Task { await model.appleMusic.requestAuthorization() }
                         }
                     }
-                    Text("建歌单要订阅；自签安装可能缺 MusicKit 权限，授权或建歌单会失败。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     if !model.appleMusic.searchNote.isEmpty {
-                        Text(model.appleMusic.searchNote)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        Text(model.appleMusic.searchNote).font(.caption).foregroundStyle(.orange)
                     }
                 }
                 Section("歌单链接") {
                     TextEditor(text: $model.input)
-                        .frame(minHeight: 72)
-                    Text("支持 Spotify、网易云、QQ、酷狗、酷我、波点、汽水歌单链接或分享口令；咪咕公开接口要登录，读不到。也可粘贴文本，每行「歌名 - 歌手」，或扫码导入歌单二维码。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button(model.busy ? "处理中…" : "读取并匹配") {
-                        Task { await model.run() }
-                    }
-                    .disabled(model.busy || model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("扫码导入") { scanning = true }
+                        .frame(minHeight: 76)
+                        .focused($inputFocused)
+                        .overlay(alignment: .topLeading) {
+                            if model.input.isEmpty {
+                                Text("粘贴歌单链接或分享口令…")
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8).padding(.leading, 4)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    HStack(spacing: 10) {
+                        Button {
+                            inputFocused = false
+                            Task { await model.run() }
+                        } label: {
+                            Label(model.busy ? "处理中…" : "读取并匹配", systemImage: "wand.and.stars")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy || model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button { scanning = true } label: {
+                            Label("扫码", systemImage: "qrcode.viewfinder")
+                        }
+                        .buttonStyle(.bordered)
                         .disabled(model.busy)
-                    if !model.rows.isEmpty, model.appleMusic.authorized,
-                       !model.unmatchedRows.isEmpty {
-                        Button("开始匹配") { Task { await model.matchAll() } }
+                    }
+                    if !model.rows.isEmpty, model.appleMusic.authorized, !model.unmatchedRows.isEmpty {
+                        Button("开始匹配") { inputFocused = false; Task { await model.matchAll() } }
                             .disabled(model.busy)
                     }
                     if model.busy, !model.rows.isEmpty {
                         Button("停止匹配", role: .destructive) { model.cancelMatching() }
                     }
+                    Text("支持 Spotify、网易云、QQ、酷狗、酷我、波点、汽水；咪咕要登录读不到。也可粘贴文本，每行「歌名 - 歌手」。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if !model.stage.isEmpty || !model.error.isEmpty || !model.result.isEmpty {
+                if model.busy, model.progressTotal > 0 {
+                    Section {
+                        ProgressView(value: Double(model.progressDone),
+                                     total: Double(max(model.progressTotal, 1)))
+                            .tint(.pink)
+                        Text(model.stage).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if !model.stage.isEmpty || !model.error.isEmpty || !model.result.isEmpty {
                     Section {
                         if !model.stage.isEmpty { Text(model.stage) }
-                        if !model.result.isEmpty {
-                            Text(model.result).foregroundStyle(.green)
-                        }
-                        if !model.error.isEmpty {
-                            Text(model.error).foregroundStyle(.red)
-                        }
+                        if !model.result.isEmpty { Text(model.result).foregroundStyle(.green) }
+                        if !model.error.isEmpty { Text(model.error).foregroundStyle(.red) }
                     }
                 }
                 if !model.rows.isEmpty {
                     Section {
-                        LabeledContent("歌单", value: model.playlistName)
-                        LabeledContent("来源", value: model.platformName)
-                        LabeledContent("已匹配", value: "\(model.matchedRows.count) 首")
-                        LabeledContent("未匹配", value: "\(model.unmatchedRows.count - model.failedRows.count) 首")
-                        if !model.failedRows.isEmpty {
-                            LabeledContent("搜索失败", value: "\(model.failedRows.count) 首")
-                        }
-                        if !model.skippedRows.isEmpty {
-                            LabeledContent("已跳过", value: "\(model.skippedRows.count) 首")
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(model.playlistName).font(.headline)
+                            Text("来源 \(model.platformName) · 共 \(model.rows.count) 首")
+                                .font(.caption).foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                statCard("已匹配", model.matchedRows.count, .green)
+                                statCard("未匹配", model.unmatchedRows.count - model.failedRows.count, .orange)
+                                statCard("搜索失败", model.failedRows.count, .red)
+                                statCard("已跳过", model.skippedRows.count, .gray)
+                            }
                         }
                         ForEach(model.reasonCounts, id: \.reason) { entry in
                             LabeledContent(entry.reason, value: "\(entry.count) 首")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        Button("在 Apple Music 建同名歌单（\(model.matchedRows.count) 首）") {
+                        Button {
+                            inputFocused = false
                             Task { await model.create() }
+                        } label: {
+                            Label("在 Apple Music 建同名歌单（\(model.matchedRows.count) 首）",
+                                  systemImage: "music.note.list")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.borderedProminent)
                         .disabled(model.busy || model.matchedRows.isEmpty || !model.appleMusic.canCreate)
                         if !model.appleMusic.canCreate {
                             Text("当前账号建不了歌单（没订阅或没授权）。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -430,9 +490,7 @@ struct ContentView: View {
                             rowView(row)
                                 .contentShape(Rectangle())
                                 .onTapGesture { picking = row }
-                                .swipeActions {
-                                    Button("跳过") { setSkipped(row, true) }
-                                }
+                                .swipeActions { Button("跳过") { setSkipped(row, true) } }
                         }
                     }
                 }
@@ -442,9 +500,7 @@ struct ContentView: View {
                             rowView(row)
                                 .contentShape(Rectangle())
                                 .onTapGesture { picking = row }
-                                .swipeActions {
-                                    Button("跳过") { setSkipped(row, true) }
-                                }
+                                .swipeActions { Button("跳过") { setSkipped(row, true) } }
                         }
                     }
                 }
@@ -452,18 +508,22 @@ struct ContentView: View {
                     Section("已跳过") {
                         ForEach(model.skippedRows) { row in
                             rowView(row)
-                                .swipeActions {
-                                    Button("恢复") { setSkipped(row, false) }
-                                }
+                                .swipeActions { Button("恢复") { setSkipped(row, false) } }
                         }
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded { inputFocused = false })
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { inputFocused = false }
+                }
+            }
             .navigationTitle("HAo 歌单导入")
             .task { await model.appleMusic.refreshStatus() }
-            .sheet(item: $picking) { row in
-                ManualPickView(model: model, row: row)
-            }
+            .sheet(item: $picking) { row in ManualPickView(model: model, row: row) }
             .sheet(isPresented: $scanning) {
                 QRScannerView { code in
                     scanning = false
@@ -474,29 +534,37 @@ struct ContentView: View {
         }
     }
 
+    private func statCard(_ title: String, _ value: Int, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(value)").font(.headline.bold()).foregroundStyle(color)
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+    }
 
     private var recordsTab: some View {
         NavigationStack {
             List {
                 if model.records.isEmpty {
-                    Text("还没有导入记录。导入一次后会保存在这里，没成功的歌可以重试。")
-                        .foregroundStyle(.secondary)
+                    ContentUnavailableView("还没有导入记录", systemImage: "clock.arrow.circlepath",
+                                           description: Text("导入一次后保存在这里，没成功的歌可以重试。"))
                 }
                 ForEach(model.records) { record in
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(record.playlistName).font(.headline)
                         Text("\(record.platformName) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 12) {
-                            Text("成功 \(record.added)").foregroundStyle(.green)
-                            Text("失败 \(record.failed)").foregroundStyle(.red)
-                            Text("未匹配 \(record.unmatched)").foregroundStyle(.orange)
-                            Text("共 \(record.total) 首").foregroundStyle(.secondary)
-                        }.font(.caption)
+                        HStack(spacing: 8) {
+                            statCard("成功", record.added, .green)
+                            statCard("失败", record.failed, .red)
+                            statCard("未匹配", record.unmatched, .orange)
+                            statCard("共", record.total, .gray)
+                        }
                         if !record.retrySongs.isEmpty {
-                            Button("重试未成功的 \(record.retrySongs.count) 首") {
-                                model.retry(record)
-                            }.disabled(model.busy)
+                            Button("重试未成功的 \(record.retrySongs.count) 首") { model.retry(record) }
+                                .disabled(model.busy)
                         }
                     }
                     .swipeActions {
@@ -520,14 +588,13 @@ struct ContentView: View {
                     }
                 }
                 Section("匹配") {
-                    Stepper("最低匹配分：\(model.minScore)", value: $model.minScore,
-                            in: 0...100, step: 5)
+                    Stepper("最低匹配分：\(model.minScore)", value: $model.minScore, in: 0...100, step: 5)
                         .onChange(of: model.minScore) { model.applyMinScore() }
-                    Text("90 分以上基本是同一版；70-89 多半对但专辑或时长有出入；60-69 证据偏弱；低于 60 不建议自动导入。手动选的不受最低分影响。")
+                    Text("90 分以上基本是同一版；70-89 多半对但专辑或时长有出入；60-69 证据偏弱。手动选的不受最低分影响。账号区曲库优先匹配和加入。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: "0.1.0 build 4")
+                    LabeledContent("版本", value: "0.1.0 build 5")
                     Text("全部功能免费，无会员、无内购、无付费墙。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -543,39 +610,53 @@ struct ContentView: View {
 
     @ViewBuilder
     private func rowView(_ row: MatchRow) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(row.source.title)
-                Spacer()
-                if row.matched != nil {
-                    Text("\(row.score) 分")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background((row.score >= 90 ? Color.green : row.score >= 70 ? Color.orange : Color.red).opacity(0.15), in: Capsule())
+        HStack(spacing: 10) {
+            coverView(row)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(row.source.title).font(.subheadline.bold()).lineLimit(1)
+                    Spacer()
+                    if row.matched != nil {
+                        Text("\(row.score) 分")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background((row.score >= 90 ? Color.green : row.score >= 70 ? Color.orange : Color.red).opacity(0.15), in: Capsule())
+                            .foregroundStyle(row.score >= 90 ? .green : row.score >= 70 ? .orange : .red)
+                    }
+                }
+                Text("\(row.source.artist)\(row.source.album.isEmpty ? "" : " · \(row.source.album)")")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if let matched = row.matched {
+                    Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(matched.storefronts.isEmpty ? "" : "（\(matched.storefronts.joined(separator: "/"))区）")\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "")")
+                        .font(.caption).foregroundStyle(.green).lineLimit(2)
+                }
+                if !row.addFailedReason.isEmpty {
+                    Text("加入失败：\(row.addFailedReason)").font(.caption).foregroundStyle(.red)
+                } else if row.searchFailed {
+                    Text("搜索失败，不是曲库没有").font(.caption).foregroundStyle(.red)
+                } else if !row.unmatchedReason.isEmpty {
+                    Text(row.unmatchedReason).font(.caption).foregroundStyle(.orange)
                 }
             }
-            Text("\(row.source.artist)\(row.source.album.isEmpty ? "" : " · \(row.source.album)")")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if let matched = row.matched {
-                Text("→ \(matched.title) · \(matched.artist) · \(matched.album)\(matched.storefronts.isEmpty ? "" : "（\(matched.storefronts.joined(separator: "/"))区）")\(row.manual ? "（手动）" : row.tier > 1 ? "（次级匹配）" : "") · 匹配分 \(row.score)")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            }
-            if !row.addFailedReason.isEmpty {
-                Text("加入失败：\(row.addFailedReason)")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            } else if row.searchFailed {
-                Text("搜索失败，不是曲库没有")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            } else if !row.unmatchedReason.isEmpty {
-                Text(row.unmatchedReason)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func coverView(_ row: MatchRow) -> some View {
+        let url = row.matched?.cover ?? row.source.cover.flatMap(URL.init(string:))
+        AsyncImage(url: url) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else {
+                ZStack {
+                    Color.pink.opacity(0.12)
+                    Image(systemName: "music.note").foregroundStyle(.pink)
+                }
             }
         }
+        .frame(width: 48, height: 48)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -587,6 +668,7 @@ struct ManualPickView: View {
     @State private var results: [CatalogSong] = []
     @State private var searching = false
     @State private var error = ""
+    @FocusState private var termFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -594,28 +676,42 @@ struct ManualPickView: View {
                 Section("原歌曲") {
                     Text(row.source.title)
                     Text("\(row.source.artist)\(row.source.album.isEmpty ? "" : " · \(row.source.album)")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("Apple Music 搜索") {
+                Section("Apple Music 搜索（账号区优先）") {
                     HStack {
                         TextField("歌名 歌手", text: $term)
                             .textInputAutocapitalization(.never)
-                        Button(searching ? "搜…" : "搜索") { Task { await search() } }
-                            .disabled(searching || term.isEmpty)
+                            .focused($termFocused)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await search() } }
+                        Button(searching ? "搜…" : "搜索") {
+                            termFocused = false
+                            Task { await search() }
+                        }
+                        .disabled(searching || term.isEmpty)
                     }
-                    if !error.isEmpty {
-                        Text(error).font(.caption).foregroundStyle(.red)
-                    }
+                    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
                     ForEach(results) { candidate in
-                        Button {
-                            pick(candidate)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(candidate.title).foregroundStyle(.primary)
-                                Text("\(candidate.artist) · \(candidate.album)\(candidate.storefronts.isEmpty ? "" : "（\(candidate.storefronts.joined(separator: "/"))区）")")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        Button { pick(candidate) } label: {
+                            HStack(spacing: 10) {
+                                AsyncImage(url: candidate.cover) { phase in
+                                    if let image = phase.image {
+                                        image.resizable().scaledToFill()
+                                    } else {
+                                        ZStack {
+                                            Color.pink.opacity(0.12)
+                                            Image(systemName: "music.note").foregroundStyle(.pink)
+                                        }
+                                    }
+                                }
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(candidate.title).foregroundStyle(.primary)
+                                    Text("\(candidate.artist) · \(candidate.album)\(candidate.storefronts.isEmpty ? "" : "（\(candidate.storefronts.joined(separator: "/"))区）")")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -629,12 +725,17 @@ struct ManualPickView: View {
                     }
                 }
             }
-            .navigationTitle("手动选歌")
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { termFocused = false }
+                }
             }
+            .navigationTitle("手动选歌")
             .task {
                 term = "\(row.source.title) \(row.source.artist)"
                 await search()
